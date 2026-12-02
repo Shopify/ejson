@@ -1,3 +1,7 @@
+# 1.6.1
+
+* Security: release binaries are built with Go 1.27.4 and golang.org/x/crypto v0.59.0. This fixes the Go standard library and golang.org/x/crypto advisories that `govulncheck -mode=binary` reports for 1.6.0.
+
 # 1.6.0
 
 * Security: `ejson decrypt -o` now creates new output files with mode `0600`, further restricted by the process umask, instead of `0666` before umask (usually `0644`). Existing output files keep their permissions and ownership and are updated in place.
