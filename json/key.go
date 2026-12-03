@@ -2,8 +2,11 @@ package json
 
 import (
 	"encoding/hex"
-	"encoding/json"
+	stdjson "encoding/json"
 	"errors"
+	"strings"
+
+	ejsoncrypto "github.com/Shopify/ejson/crypto"
 )
 
 const (
@@ -20,43 +23,78 @@ var ErrPublicKeyMissing = errors.New("public key not present in EJSON file")
 // value could not be parsed into a valid key.
 var ErrPublicKeyInvalid = errors.New("public key has invalid format")
 
+// ErrSessionInvalid means a top-level _ejson_v2_session_<sid> field was malformed.
+var ErrSessionInvalid = errors.New("v2 session field has invalid format")
+
 // ExtractPublicKey finds the _public_key value in an EJSON document and
-// parses it into a key usable with the crypto library.
+// parses it into a legacy v1 key usable with the crypto library.
 func ExtractPublicKey(data []byte) (key [32]byte, err error) {
-	var (
-		obj map[string]interface{}
-		ks  string
-		ok  bool
-		bs  []byte
-	)
-	err = json.Unmarshal(data, &obj)
+	ks, err := extractTopLevelString(data, PublicKeyField, ErrPublicKeyMissing, ErrPublicKeyInvalid)
 	if err != nil {
-		return
-	}
-	k, ok := obj[PublicKeyField]
-	if !ok {
-		goto missing
-	}
-	ks, ok = k.(string)
-	if !ok {
-		goto invalid
+		return key, err
 	}
 	if len(ks) != 64 {
-		goto invalid
+		return key, ErrPublicKeyInvalid
 	}
-	bs, err = hex.DecodeString(ks)
-	if err != nil {
-		goto invalid
-	}
-	if len(bs) != 32 {
-		goto invalid
+	bs, err := hex.DecodeString(ks)
+	if err != nil || len(bs) != 32 {
+		return key, ErrPublicKeyInvalid
 	}
 	copy(key[:], bs)
-	return
-missing:
-	err = ErrPublicKeyMissing
-	return
-invalid:
-	err = ErrPublicKeyInvalid
-	return
+	return key, nil
+}
+
+// ExtractCryptoPublicKey finds the _public_key value in an EJSON document and
+// parses it into a schema-aware public key (v1 legacy or v2 hybrid).
+func ExtractCryptoPublicKey(data []byte) (ejsoncrypto.PublicKey, error) {
+	ks, err := extractTopLevelString(data, PublicKeyField, ErrPublicKeyMissing, ErrPublicKeyInvalid)
+	if err != nil {
+		return nil, err
+	}
+	key, err := ejsoncrypto.ParsePublicKeyString(ks)
+	if err != nil {
+		return nil, ErrPublicKeyInvalid
+	}
+	return key, nil
+}
+
+// ExtractSessions parses all top-level _ejson_v2_session_<sid> fields in data.
+func ExtractSessions(data []byte) ([]ejsoncrypto.Session, error) {
+	var obj map[string]any
+	if err := stdjson.Unmarshal(data, &obj); err != nil {
+		return nil, err
+	}
+	var sessions []ejsoncrypto.Session
+	for k, v := range obj {
+		if !strings.HasPrefix(k, ejsoncrypto.SessionFieldPrefix) {
+			continue
+		}
+		sid := strings.TrimPrefix(k, ejsoncrypto.SessionFieldPrefix)
+		s, ok := v.(string)
+		if !ok {
+			return nil, ErrSessionInvalid
+		}
+		sess, err := ejsoncrypto.ParseSession(sid, s)
+		if err != nil {
+			return nil, ErrSessionInvalid
+		}
+		sessions = append(sessions, sess)
+	}
+	return sessions, nil
+}
+
+func extractTopLevelString(data []byte, field string, missingErr, invalidErr error) (string, error) {
+	var obj map[string]any
+	if err := stdjson.Unmarshal(data, &obj); err != nil {
+		return "", err
+	}
+	k, ok := obj[field]
+	if !ok {
+		return "", missingErr
+	}
+	ks, ok := k.(string)
+	if !ok {
+		return "", invalidErr
+	}
+	return ks, nil
 }
