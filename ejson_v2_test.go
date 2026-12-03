@@ -96,6 +96,12 @@ func TestHybridV2EncryptDecryptMultiSessionAndPruning(t *testing.T) {
 		t.Fatal("existing EJ[2:...] values were modified on session 2")
 	}
 
+	// Both sessions used counter zero. Retaining both must be a byte-for-byte no-op.
+	encNoop.Reset()
+	if _, err := Encrypt(bytes.NewReader(enc2Bytes), &encNoop); err != nil || !bytes.Equal(encNoop.Bytes(), enc2Bytes) {
+		t.Fatalf("multi-session no-op changed or refused the document: %v", err)
+	}
+
 	// Decrypting multi-session document recovers all three secrets.
 	var dec2 bytes.Buffer
 	if err := Decrypt(bytes.NewReader(enc2Bytes), &dec2, keydir, ""); err != nil {

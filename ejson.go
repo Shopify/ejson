@@ -79,9 +79,6 @@ func encryptBytes(data []byte, forceEncrypt bool) ([]byte, error) {
 		}
 		encrypter := myKP.Encrypter(pub.Key)
 		action := func(msg []byte) ([]byte, error) {
-			// A well-formed v2 value does not belong in a v1 document. Every
-			// other string keeps the legacy v1 behavior: Encrypter.Encrypt
-			// skips what v1 has always treated as boxed and seals the rest.
 			if crypto.IsHybridBoxedMessage(msg) {
 				return nil, fmt.Errorf("v1 document cannot contain EJ[%d:...] values", crypto.SchemaVersionHybrid)
 			}
@@ -95,8 +92,7 @@ func encryptBytes(data []byte, forceEncrypt bool) ([]byte, error) {
 		return walker.Walk(data)
 
 	case crypto.HybridPublicKey:
-		// Refuse a malformed _ejson_v2_session_<sid> field upfront, including
-		// one that would otherwise be pruned below.
+		// Validate even session fields that will be pruned.
 		if _, err := json.SessionsForWrite(data); err != nil {
 			return nil, err
 		}
@@ -115,22 +111,14 @@ func encryptBytes(data []byte, forceEncrypt bool) ([]byte, error) {
 			return nil, err
 		}
 
-		// Write the new session field if any value was encrypted in this run.
 		referenced := encrypter.ReferencedSessions()
 		if sess, hasNewSession := encrypter.Session(); hasNewSession {
-			newdata, err = json.InsertTopLevelStringAfterPrefix(
-				newdata,
-				crypto.SessionFieldPrefix,
-				json.PublicKeyField,
-				sess.FieldName(),
-				sess.EncBase64(),
-			)
+			newdata, err = json.InsertSession(newdata, sess)
 			if err != nil {
 				return nil, err
 			}
 		}
 
-		// Prune any session fields that no value refers to (PQC-9 Decision 4).
 		newdata, err = json.DeleteTopLevelFieldsByPrefix(newdata, crypto.SessionFieldPrefix, func(fieldName string) bool {
 			sid := strings.TrimPrefix(fieldName, crypto.SessionFieldPrefix)
 			_, ok := referenced[sid]
@@ -149,14 +137,8 @@ func encryptBytes(data []byte, forceEncrypt bool) ([]byte, error) {
 	}
 }
 
-// checkHybridOutput reads the v2 document that is about to be written the way
-// Decrypt will, and refuses it unless it is still addressed to pub and holds a
-// valid session record for every session its values refer to.
-//
-// The input alone cannot tell: the walker picks the values to transform by the
-// raw first byte of a field name, while these readers decode the name first.
-// A _public_key or session field whose leading underscore is JSON-escaped is
-// metadata to the readers and has just been sealed as a secret by the walker.
+// Validate the result: the walker skips raw underscore prefixes, but metadata
+// readers decode field names, so an escaped metadata field may have been sealed.
 func checkHybridOutput(out []byte, pub crypto.HybridPublicKey, referenced map[string]struct{}) error {
 	outKey, err := json.ExtractCryptoPublicKey(out)
 	if err != nil || outKey.String() != pub.String() {
@@ -223,26 +205,8 @@ func Reencrypt(in io.Reader, out io.Writer, keydir, userSuppliedPrivateKey, newP
 	_, sourceIsV2 := sourceKey.(crypto.HybridPublicKey)
 	_, targetIsV2 := targetKey.(crypto.HybridPublicKey)
 
-	fieldNames, err := json.TopLevelFieldNames(data)
-	if err != nil {
+	if err := json.CheckRotationFields(data, !sourceIsV2 && targetIsV2); err != nil {
 		return -1, err
-	}
-	publicKeyFields := 0
-	for _, name := range fieldNames {
-		if name == json.PublicKeyField {
-			publicKeyFields++
-		}
-		// _ejson_v2_session_ fields are ordinary application data in a v1
-		// document. Keep them on v1 -> v1 rotation; a v2 document has no
-		// room for them, so refuse the migration rather than drop them.
-		if !sourceIsV2 && targetIsV2 && strings.HasPrefix(name, crypto.SessionFieldPrefix) {
-			return -1, fmt.Errorf("cannot migrate to v2: %w: %q", json.ErrSessionFieldCollision, name)
-		}
-	}
-	// The key reader and the key editor disagree on which duplicate wins, so
-	// a rotation could leave the old recipient in effect.
-	if publicKeyFields > 1 {
-		return -1, json.ErrPublicKeyDuplicate
 	}
 
 	var decrypted bytes.Buffer
@@ -257,7 +221,7 @@ func Reencrypt(in io.Reader, out io.Writer, keydir, userSuppliedPrivateKey, newP
 		}
 	}
 	if newPublicKey != "" {
-		clean, err = json.SetTopLevelStringField(clean, "", json.PublicKeyField, newPublicKey)
+		clean, err = json.ReplacePublicKey(clean, newPublicKey)
 		if err != nil {
 			return -1, err
 		}

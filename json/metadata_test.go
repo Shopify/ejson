@@ -77,14 +77,14 @@ func TestFormatPreservingSessionMetadataEdits(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			// Insert first session field after _public_key.
-			out, err := InsertTopLevelStringAfterPrefix([]byte(tc.in), ejsoncrypto.SessionFieldPrefix, PublicKeyField, ejsoncrypto.SessionFieldPrefix+"aaaa", "ENC1")
+			out, err := InsertSession([]byte(tc.in), ejsoncrypto.Session{ID: "aaaa", Enc: []byte("one")})
 			if err != nil {
 				t.Fatalf("insert session 1: %v", err)
 			}
 			assertValidJSON(t, out)
 
 			// Insert second session field after the first session field.
-			out, err = InsertTopLevelStringAfterPrefix(out, ejsoncrypto.SessionFieldPrefix, PublicKeyField, ejsoncrypto.SessionFieldPrefix+"bbbb", "ENC2")
+			out, err = InsertSession(out, ejsoncrypto.Session{ID: "bbbb", Enc: []byte("two")})
 			if err != nil {
 				t.Fatalf("insert session 2: %v", err)
 			}
@@ -103,19 +103,45 @@ func TestFormatPreservingSessionMetadataEdits(t *testing.T) {
 			}
 
 			// Update _public_key in place.
-			out, err = SetTopLevelStringField(out, "", PublicKeyField, "v2:replaced")
+			out, err = ReplacePublicKey(out, "v2:replaced")
 			if err != nil {
-				t.Fatalf("SetTopLevelStringField: %v", err)
+				t.Fatalf("ReplacePublicKey: %v", err)
 			}
 			assertValidJSON(t, out)
 			var parsed map[string]any
 			if err := stdjson.Unmarshal(out, &parsed); err != nil {
 				t.Fatal(err)
 			}
-			if parsed[PublicKeyField] != "v2:replaced" || parsed[ejsoncrypto.SessionFieldPrefix+"bbbb"] != "ENC2" {
+			if parsed[PublicKeyField] != "v2:replaced" || parsed[ejsoncrypto.SessionFieldPrefix+"bbbb"] != "dHdv" {
 				t.Fatalf("unexpected parsed map: %#v", parsed)
 			}
 		})
+	}
+}
+
+func TestInsertSessionAfterLastDecodedSession(t *testing.T) {
+	const prefix = `{"_public_key":"k","_ejson_v2_session_a":"x","\u005fejson_v2_session_a":"x"`
+	const rest = `,"secret":"s"}`
+	out, err := InsertSession([]byte(prefix+rest), ejsoncrypto.Session{ID: "b", Enc: []byte("two")})
+	if want := prefix + `,"_ejson_v2_session_b":"dHdv"` + rest; err != nil || string(out) != want {
+		t.Fatalf("InsertSession: got %s, %v; want %s", out, err, want)
+	}
+}
+
+func TestMetadataEditPreconditions(t *testing.T) {
+	for doc, want := range map[string]error{
+		`{"other":1}`: ErrPublicKeyMissing,
+		`{"_public_key":"a","\u005fpublic_key":"b"}`: ErrPublicKeyDuplicate,
+	} {
+		if _, err := ReplacePublicKey([]byte(doc), "new"); err != want {
+			t.Fatalf("ReplacePublicKey(%s): got %v, want %v", doc, err, want)
+		}
+	}
+	session := ejsoncrypto.Session{ID: "aaaa"}
+	for _, doc := range []string{`{"other":1}`, `{"_public_key":"a","\u005fejson_v2_session_aaaa":"enc"}`} {
+		if _, err := InsertSession([]byte(doc), session); err == nil {
+			t.Fatalf("InsertSession(%s) unexpectedly succeeded", doc)
+		}
 	}
 }
 

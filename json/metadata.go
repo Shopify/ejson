@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 
+	ejsoncrypto "github.com/Shopify/ejson/crypto"
 	"github.com/dustin/gojson"
 )
 
@@ -171,65 +172,81 @@ func findField(fields []topField, name string) int {
 	return -1
 }
 
-// TopLevelFieldNames returns the decoded name of every top-level field in
-// document order. A name that appears more than once is returned each time.
-func TopLevelFieldNames(data []byte) ([]string, error) {
-	obj, err := parseTopObject(data)
-	if err != nil {
-		return nil, err
+func (obj topObject) publicKeyField() (topField, error) {
+	i := findField(obj.fields, PublicKeyField)
+	if i < 0 {
+		return topField{}, ErrPublicKeyMissing
 	}
-	names := make([]string, len(obj.fields))
-	for i, f := range obj.fields {
-		names[i] = f.name
+	if findField(obj.fields[i+1:], PublicKeyField) >= 0 {
+		return topField{}, ErrPublicKeyDuplicate
 	}
-	return names, nil
+	return obj.fields[i], nil
 }
 
-// SetTopLevelStringField sets a top-level string field without reformatting
-// unrelated keys. If key exists, its value is updated in place. Otherwise it
-// is inserted right after afterKey (or after the last field with afterPrefix
-// when afterKey is empty, falling back to _public_key).
-func SetTopLevelStringField(data []byte, afterKey, key, value string) ([]byte, error) {
+// CheckRotationFields rejects ambiguous recipients and v1 fields reserved by v2.
+func CheckRotationFields(data []byte, migratingToV2 bool) error {
 	obj, err := parseTopObject(data)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	quotedVal, err := quoteBytes([]byte(value))
-	if err != nil {
-		return nil, err
+	if _, err := obj.publicKeyField(); err != nil {
+		return err
 	}
-
-	if idx := findField(obj.fields, key); idx >= 0 {
-		f := obj.fields[idx]
-		return splice(data, f.valStart, f.valEnd, quotedVal), nil
-	}
-
-	return insertTopLevelRawField(data, obj, afterKey, key, quotedVal)
-}
-
-// InsertTopLevelStringAfterPrefix inserts key/value right after the last
-// top-level field matching prefix (or after fallbackKey if none match), or
-// updates key in place if it already exists.
-func InsertTopLevelStringAfterPrefix(data []byte, prefix, fallbackKey, key, value string) ([]byte, error) {
-	obj, err := parseTopObject(data)
-	if err != nil {
-		return nil, err
-	}
-	quotedVal, err := quoteBytes([]byte(value))
-	if err != nil {
-		return nil, err
-	}
-	if idx := findField(obj.fields, key); idx >= 0 {
-		f := obj.fields[idx]
-		return splice(data, f.valStart, f.valEnd, quotedVal), nil
-	}
-	afterKey := fallbackKey
-	for _, f := range obj.fields {
-		if strings.HasPrefix(f.name, prefix) {
-			afterKey = f.name
+	if migratingToV2 {
+		for _, f := range obj.fields {
+			if strings.HasPrefix(f.name, ejsoncrypto.SessionFieldPrefix) {
+				return fmt.Errorf("cannot migrate to v2: %w: %q", ErrSessionFieldCollision, f.name)
+			}
 		}
 	}
-	return insertTopLevelRawField(data, obj, afterKey, key, quotedVal)
+	return nil
+}
+
+// ReplacePublicKey replaces the unique decoded _public_key value in place.
+func ReplacePublicKey(data []byte, value string) ([]byte, error) {
+	obj, err := parseTopObject(data)
+	if err != nil {
+		return nil, err
+	}
+	f, err := obj.publicKeyField()
+	if err != nil {
+		return nil, err
+	}
+	quoted, err := quoteBytes([]byte(value))
+	if err != nil {
+		return nil, err
+	}
+	return splice(data, f.valStart, f.valEnd, quoted), nil
+}
+
+// InsertSession adds a new session after the last session field, or after _public_key.
+func InsertSession(data []byte, session ejsoncrypto.Session) ([]byte, error) {
+	obj, err := parseTopObject(data)
+	if err != nil {
+		return nil, err
+	}
+	key := session.FieldName()
+	idx := findField(obj.fields, PublicKeyField)
+	for i, f := range obj.fields {
+		if f.name == key {
+			return nil, fmt.Errorf("v2 session field already exists: %q", key)
+		}
+		if strings.HasPrefix(f.name, ejsoncrypto.SessionFieldPrefix) {
+			idx = i
+		}
+	}
+	if idx < 0 {
+		return nil, ErrPublicKeyMissing
+	}
+	quotedKey, err := quoteBytes([]byte(key))
+	if err != nil {
+		return nil, err
+	}
+	rawVal, err := quoteBytes([]byte(session.EncBase64()))
+	if err != nil {
+		return nil, err
+	}
+	return insertAfter(data, obj.fields[idx], quotedKey, rawVal), nil
 }
 
 // DeleteTopLevelField removes a top-level key and its value from a JSON object
@@ -276,32 +293,7 @@ func DeleteTopLevelFieldsByPrefix(data []byte, prefix string, keep func(name str
 	return out, nil
 }
 
-func findAnchor(fields []topField, afterKey string) int {
-	if idx := findField(fields, afterKey); idx >= 0 {
-		return idx
-	}
-	if idx := findField(fields, PublicKeyField); idx >= 0 {
-		return idx
-	}
-	if len(fields) > 0 {
-		return 0
-	}
-	return -1
-}
-
-func insertTopLevelRawField(data []byte, obj topObject, afterKey, key string, rawVal []byte) ([]byte, error) {
-	quotedKey, err := quoteBytes([]byte(key))
-	if err != nil {
-		return nil, err
-	}
-
-	if len(obj.fields) == 0 {
-		entry := append(append(quotedKey, []byte(": ")...), rawVal...)
-		return splice(data, obj.start+1, obj.start+1, entry), nil
-	}
-
-	anchorIdx := findAnchor(obj.fields, afterKey)
-	anchor := obj.fields[anchorIdx]
+func insertAfter(data []byte, anchor topField, quotedKey, rawVal []byte) []byte {
 	sep := string(data[anchor.colonIdx:anchor.valStart])
 	nl := detectNewline(data)
 
@@ -317,7 +309,7 @@ func insertTopLevelRawField(data []byte, obj topObject, afterKey, key string, ra
 		}
 		insertion = []byte(commaSep + string(quotedKey) + sep + string(rawVal))
 	}
-	return splice(data, anchor.valEnd, anchor.valEnd, insertion), nil
+	return splice(data, anchor.valEnd, anchor.valEnd, insertion)
 }
 
 func splice(data []byte, start, end int, insert []byte) []byte {
