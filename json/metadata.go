@@ -171,6 +171,20 @@ func findField(fields []topField, name string) int {
 	return -1
 }
 
+// TopLevelFieldNames returns the decoded name of every top-level field in
+// document order. A name that appears more than once is returned each time.
+func TopLevelFieldNames(data []byte) ([]string, error) {
+	obj, err := parseTopObject(data)
+	if err != nil {
+		return nil, err
+	}
+	names := make([]string, len(obj.fields))
+	for i, f := range obj.fields {
+		names[i] = f.name
+	}
+	return names, nil
+}
+
 // SetTopLevelStringField sets a top-level string field without reformatting
 // unrelated keys. If key exists, its value is updated in place. Otherwise it
 // is inserted right after afterKey (or after the last field with afterPrefix

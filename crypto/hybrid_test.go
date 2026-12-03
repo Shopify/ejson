@@ -3,8 +3,12 @@ package crypto
 import (
 	"bytes"
 	"encoding/hex"
+	"encoding/json"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 )
 
@@ -296,4 +300,299 @@ func TestDeterministicDeriveKeypairAndSession(t *testing.T) {
 	if _, err := ParseSession(badID, sess.EncBase64()); err == nil {
 		t.Fatal("ParseSession must reject session id that does not match SHA-384(enc)[:16]")
 	}
+}
+
+// The known-answer ciphertexts must come out of the encrypter that writes
+// documents, so the session is fixed but nonce, AAD, counter allocation and
+// envelope formatting are all the production code.
+func TestHybridKnownAnswerEncryption(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "testdata", "v2_vectors.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var vec struct {
+		KeyDeriveIKM  string `json:"key_derive_ikm_hex"`
+		SessionID     string `json:"session_id"`
+		SessionEncB64 string `json:"session_enc_b64"`
+		DataKeyHex    string `json:"data_key_hex"`
+		Values        []struct {
+			Name       string `json:"name"`
+			Counter    uint64 `json:"n"`
+			Plaintext  string `json:"plaintext"`
+			Ciphertext string `json:"ciphertext"`
+		} `json:"values"`
+	}
+	if err := json.Unmarshal(raw, &vec); err != nil {
+		t.Fatal(err)
+	}
+	if len(vec.Values) == 0 {
+		t.Fatal("no value vectors")
+	}
+	ikm, err := hex.DecodeString(vec.KeyDeriveIKM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub, _, err := DeriveHybridKeypair(ikm)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sess, err := ParseSession(vec.SessionID, vec.SessionEncB64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dek, err := hex.DecodeString(vec.DataKeyHex)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	enc, err := NewHybridEncrypter(pub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	enc.once.Do(func() { enc.initErr = enc.useSession(sess, dek) })
+
+	for i, v := range vec.Values {
+		if v.Counter != uint64(i) {
+			t.Fatalf("value %s has counter %d, want vectors in counter order", v.Name, v.Counter)
+		}
+		got, err := enc.EncryptPlaintext([]byte(v.Plaintext))
+		if err != nil {
+			t.Fatalf("EncryptPlaintext(%s): %v", v.Name, err)
+		}
+		if string(got) != v.Ciphertext {
+			t.Fatalf("value %s ciphertext mismatch:\ngot:  %s\nwant: %s", v.Name, got, v.Ciphertext)
+		}
+	}
+	if got, ok := enc.Session(); !ok || got.ID != vec.SessionID {
+		t.Fatalf("encrypter reported session %q (ok=%v), want %q", got.ID, ok, vec.SessionID)
+	}
+}
+
+func TestLegacyEncryptPlaintextAlwaysSeals(t *testing.T) {
+	var recipient, ephemeral Keypair
+	if err := recipient.Generate(); err != nil {
+		t.Fatal(err)
+	}
+	if err := ephemeral.Generate(); err != nil {
+		t.Fatal(err)
+	}
+	enc := ephemeral.Encrypter(recipient.Public)
+
+	boxed, err := enc.Encrypt([]byte("synthetic"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if again, err := enc.Encrypt(boxed); err != nil || !bytes.Equal(again, boxed) {
+		t.Fatalf("Encrypt must leave a boxed message alone: %s (err=%v)", again, err)
+	}
+
+	sealed, err := enc.EncryptPlaintext(boxed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Equal(sealed, boxed) {
+		t.Fatal("EncryptPlaintext returned a boxed-looking message unsealed")
+	}
+	opened, err := recipient.Decrypter().Decrypt(sealed)
+	if err != nil || !bytes.Equal(opened, boxed) {
+		t.Fatalf("decrypted %q (err=%v), want the original literal", opened, err)
+	}
+}
+
+// Encrypt keeps an existing EJ[2:...] value without the private key. It must
+// refuse the ones HybridDecrypter is bound to refuse, and nothing else.
+func TestHybridEncrypterRefusesUnreadableRetainedValues(t *testing.T) {
+	pub, priv, err := GenerateHybridKeypair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	newEncrypter := func(t *testing.T) *HybridEncrypter {
+		t.Helper()
+		enc, err := NewHybridEncrypter(pub)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return enc
+	}
+	// seal returns one session and a value for each plaintext, in counter order.
+	seal := func(t *testing.T, plaintexts ...string) (Session, [][]byte) {
+		t.Helper()
+		enc := newEncrypter(t)
+		values := make([][]byte, len(plaintexts))
+		for i, plaintext := range plaintexts {
+			value, err := enc.EncryptPlaintext([]byte(plaintext))
+			if err != nil {
+				t.Fatal(err)
+			}
+			values[i] = value
+		}
+		sess, ok := enc.Session()
+		if !ok {
+			t.Fatal("no session")
+		}
+		if got := enc.aead.Overhead(); got != hybridTagSize {
+			t.Fatalf("hybridTagSize is %d, AES-GCM tag is %d bytes", hybridTagSize, got)
+		}
+		return sess, values
+	}
+	sessA, valuesA := seal(t, "synthetic-a0", "synthetic-a1", "")
+	sessB, valuesB := seal(t, "synthetic-b0")
+
+	t.Run("duplicate_pair", func(t *testing.T) {
+		_, _, otherBox, err := loadHybridBoxedMessage(valuesA[1])
+		if err != nil {
+			t.Fatal(err)
+		}
+		for name, second := range map[string][]byte{
+			"byte_identical":       valuesA[0],
+			"different_ciphertext": dumpHybridBoxedMessage(sessA.ID, 0, otherBox),
+		} {
+			t.Run(name, func(t *testing.T) {
+				enc := newEncrypter(t)
+				if _, err := enc.Encrypt(valuesA[0]); err != nil {
+					t.Fatalf("first occurrence: %v", err)
+				}
+				_, err := enc.Encrypt(second)
+				if want := "duplicate v2 nonce (" + sessA.ID + ":0)"; err == nil || !strings.Contains(err.Error(), want) {
+					t.Fatalf("got error %v, want one containing %q", err, want)
+				}
+
+				// The reader refuses the same pair of values.
+				dec, err := NewHybridDecrypter(priv, []Session{sessA})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := dec.Decrypt(valuesA[0]); err != nil {
+					t.Fatalf("first occurrence: %v", err)
+				}
+				if _, err := dec.Decrypt(second); err == nil || !strings.Contains(err.Error(), "duplicate v2 nonce") {
+					t.Fatalf("reader accepted the repeated pair: %v", err)
+				}
+			})
+		}
+	})
+
+	t.Run("distinct_pairs_are_kept", func(t *testing.T) {
+		enc := newEncrypter(t)
+		// valuesA[0] and valuesB[0] share counter 0 under different sessions.
+		for _, value := range append(append([][]byte{}, valuesA...), valuesB...) {
+			if got, err := enc.Encrypt(value); err != nil || !bytes.Equal(got, value) {
+				t.Fatalf("Encrypt(%s) = %s (err=%v), want it unchanged", value, got, err)
+			}
+		}
+		if _, ok := enc.Session(); ok {
+			t.Fatal("retaining values created a session")
+		}
+		referenced := enc.ReferencedSessions()
+		if _, ok := referenced[sessA.ID]; !ok || len(referenced) != 2 {
+			t.Fatalf("referenced sessions: %v", referenced)
+		}
+		if _, ok := referenced[sessB.ID]; !ok {
+			t.Fatalf("referenced sessions: %v", referenced)
+		}
+	})
+
+	t.Run("ciphertext_shorter_than_tag", func(t *testing.T) {
+		_, _, box, err := loadHybridBoxedMessage(valuesA[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+		for name, short := range map[string][]byte{
+			"one_byte":           dumpHybridBoxedMessage(sessA.ID, 0, box[:1]),
+			"one_short_of_a_tag": dumpHybridBoxedMessage(sessA.ID, 0, box[:hybridTagSize-1]),
+		} {
+			t.Run(name, func(t *testing.T) {
+				// Still structurally a v2 value: only retaining it is refused.
+				if !IsHybridBoxedMessage(short) {
+					t.Fatalf("%s is no longer recognized as a v2 value", short)
+				}
+				enc := newEncrypter(t)
+				_, err := enc.Encrypt(short)
+				if want := "truncated v2 value (" + sessA.ID + ":0)"; err == nil || !strings.Contains(err.Error(), want) {
+					t.Fatalf("got error %v, want one containing %q", err, want)
+				}
+				if _, ok := enc.Session(); ok {
+					t.Fatal("the refused value was sealed as plaintext")
+				}
+
+				dec, err := NewHybridDecrypter(priv, []Session{sessA})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := dec.Decrypt(short); err != ErrDecryptionFailed {
+					t.Fatalf("reader: got %v, want ErrDecryptionFailed", err)
+				}
+
+				// As known plaintext it is sealed like any other string.
+				sealed, err := enc.EncryptPlaintext(short)
+				if err != nil || bytes.Equal(sealed, short) {
+					t.Fatalf("EncryptPlaintext(%s) = %s (err=%v), want it sealed", short, sealed, err)
+				}
+				sess, _ := enc.Session()
+				dec, err = NewHybridDecrypter(priv, []Session{sess})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if opened, err := dec.Decrypt(sealed); err != nil || !bytes.Equal(opened, short) {
+					t.Fatalf("decrypted %q (err=%v), want the original literal", opened, err)
+				}
+			})
+		}
+	})
+
+	t.Run("exact_tag_length_is_an_empty_string", func(t *testing.T) {
+		empty := valuesA[2]
+		_, _, box, err := loadHybridBoxedMessage(empty)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(box) != hybridTagSize {
+			t.Fatalf("empty plaintext sealed to %d bytes, want %d", len(box), hybridTagSize)
+		}
+		if got, err := newEncrypter(t).Encrypt(empty); err != nil || !bytes.Equal(got, empty) {
+			t.Fatalf("Encrypt(%s) = %s (err=%v), want it unchanged", empty, got, err)
+		}
+		dec, err := NewHybridDecrypter(priv, []Session{sessA})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if opened, err := dec.Decrypt(empty); err != nil || len(opened) != 0 {
+			t.Fatalf("decrypted %q (err=%v), want an empty string", opened, err)
+		}
+	})
+
+	// json.Walker runs the action for every value on its own goroutine.
+	t.Run("concurrent", func(t *testing.T) {
+		const pairs = 64
+		plaintexts := make([]string, pairs)
+		for i := range plaintexts {
+			plaintexts[i] = "synthetic"
+		}
+		_, values := seal(t, plaintexts...)
+
+		enc := newEncrypter(t)
+		refused := make([]atomic.Int32, pairs)
+		var wg sync.WaitGroup
+		for i := range pairs * 2 {
+			wg.Add(2)
+			go func() {
+				defer wg.Done()
+				if _, err := enc.Encrypt(values[i%pairs]); err != nil {
+					refused[i%pairs].Add(1)
+				}
+			}()
+			go func() {
+				defer wg.Done()
+				if _, err := enc.Encrypt([]byte("synthetic-new")); err != nil {
+					t.Errorf("new plaintext: %v", err)
+				}
+			}()
+		}
+		wg.Wait()
+		for i := range refused {
+			if got := refused[i].Load(); got != 1 {
+				t.Fatalf("value %d was refused %d times out of 2, want exactly once", i, got)
+			}
+		}
+	})
 }

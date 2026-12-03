@@ -23,8 +23,16 @@ var ErrPublicKeyMissing = errors.New("public key not present in EJSON file")
 // value could not be parsed into a valid key.
 var ErrPublicKeyInvalid = errors.New("public key has invalid format")
 
+// ErrPublicKeyDuplicate means the PublicKeyField key appears more than once at
+// the top level, so the document's recipient is ambiguous.
+var ErrPublicKeyDuplicate = errors.New("public key appears more than once in EJSON file")
+
 // ErrSessionInvalid means a top-level _ejson_v2_session_<sid> field was malformed.
 var ErrSessionInvalid = errors.New("v2 session field has invalid format")
+
+// ErrSessionFieldCollision means a v1 document uses the top-level
+// _ejson_v2_session_ prefix, which v1 never reserved, for its own data.
+var ErrSessionFieldCollision = errors.New("field name is reserved for v2 session metadata")
 
 // ExtractPublicKey finds the _public_key value in an EJSON document and
 // parses it into a legacy v1 key usable with the crypto library.
@@ -58,7 +66,8 @@ func ExtractCryptoPublicKey(data []byte) (ejsoncrypto.PublicKey, error) {
 	return key, nil
 }
 
-// ExtractSessions parses all top-level _ejson_v2_session_<sid> fields in data.
+// ExtractSessions reads the effective top-level v2 session records for decryption.
+// As with other decoded object fields, the last occurrence of each name wins.
 func ExtractSessions(data []byte) ([]ejsoncrypto.Session, error) {
 	var obj map[string]any
 	if err := stdjson.Unmarshal(data, &obj); err != nil {
@@ -81,6 +90,41 @@ func ExtractSessions(data []byte) ([]ejsoncrypto.Session, error) {
 		sessions = append(sessions, sess)
 	}
 	return sessions, nil
+}
+
+// SessionsForWrite parses every top-level v2 session field in document order.
+// Unlike a reader, a writer may preserve or delete all occurrences of a name,
+// so a later valid record must not hide an earlier malformed one.
+func SessionsForWrite(data []byte) ([]ejsoncrypto.Session, error) {
+	obj, err := parseTopObject(data)
+	if err != nil {
+		return nil, err
+	}
+	var sessions []ejsoncrypto.Session
+	for _, f := range obj.fields {
+		if !strings.HasPrefix(f.name, ejsoncrypto.SessionFieldPrefix) {
+			continue
+		}
+		var enc string
+		if err := stdjson.Unmarshal(data[f.valStart:f.valEnd], &enc); err != nil {
+			return nil, ErrSessionInvalid
+		}
+		sid := strings.TrimPrefix(f.name, ejsoncrypto.SessionFieldPrefix)
+		session, err := ejsoncrypto.ParseSession(sid, enc)
+		if err != nil {
+			return nil, ErrSessionInvalid
+		}
+		sessions = append(sessions, session)
+	}
+	return sessions, nil
+}
+
+// DeleteSessions removes only verified v2 session records.
+func DeleteSessions(data []byte) ([]byte, error) {
+	if _, err := SessionsForWrite(data); err != nil {
+		return nil, err
+	}
+	return DeleteTopLevelFieldsByPrefix(data, ejsoncrypto.SessionFieldPrefix, nil)
 }
 
 func extractTopLevelString(data []byte, field string, missingErr, invalidErr error) (string, error) {

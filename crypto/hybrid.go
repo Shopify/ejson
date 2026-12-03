@@ -22,6 +22,7 @@ const (
 	hybridDataKeySize   = 32 // AES-256
 	hybridNonceSize     = 12 // 96-bit big-endian counter nonce for AES-GCM
 	hybridSessionIDSize = 16 // 32 lowercase hex chars = SHA-384(enc)[:16]
+	hybridTagSize       = 16 // AES-GCM authentication tag, part of every ciphertext
 
 	hybridHPKEInfoPrefix  = "ejson v2\x00"
 	hybridExportContext   = "ejson v2 data key"
@@ -152,36 +153,14 @@ func OpenHybridSession(privateKey HybridPrivateKey, sess Session) ([]byte, error
 	return dek, nil
 }
 
-// EncryptValueWithSessionKey encrypts a single plaintext value with an explicit
-// 32-byte session data key, session ID, and counter n. Exposed for deterministic
-// known-answer test vectors.
-func EncryptValueWithSessionKey(sid string, n uint64, dek, plaintext []byte) ([]byte, error) {
-	if !isValidSessionID(sid) {
-		return nil, fmt.Errorf("invalid session id")
-	}
-	if len(dek) != hybridDataKeySize {
-		return nil, fmt.Errorf("invalid data key length")
-	}
-	block, err := aes.NewCipher(dek)
-	if err != nil {
-		return nil, err
-	}
-	aead, err := cipher.NewGCM(block)
-	if err != nil {
-		return nil, err
-	}
-	nonce := hybridCounterNonce(n)
-	aad := hybridValueAAD(sid, n)
-	ct := aead.Seal(nil, nonce[:], plaintext, aad)
-	return dumpHybridBoxedMessage(sid, n, ct), nil
-}
-
 // HybridEncrypter encrypts JSON string values for one v2 edit session. At most
 // one HPKE encapsulation is performed lazily on the first unencrypted value;
 // all values encrypted during the session share the exported AES-256-GCM data
 // key with unique counted 96-bit big-endian nonces. Existing EJ[2:...] values
 // are preserved and their session IDs recorded so unreferenced sessions can be
-// pruned. Existing EJ[1:...] or unknown-version EJ[...] values are refused per
+// pruned, unless HybridDecrypter is bound to refuse them: a ciphertext shorter
+// than its authentication tag, or a (sid, n) pair already used by another
+// value. Existing EJ[1:...] or unknown-version EJ[...] values are refused per
 // PQC-9 Decision 4. Safe for concurrent use by json.Walker.
 type HybridEncrypter struct {
 	peerPublic HybridPublicKey
@@ -193,8 +172,9 @@ type HybridEncrypter struct {
 	used    bool
 	counter atomic.Uint64
 
-	refMu   sync.Mutex
-	refSIDs map[string]struct{}
+	refMu    sync.Mutex
+	refSIDs  map[string]struct{}
+	refPairs map[sessionNonceKey]struct{}
 }
 
 // NewHybridEncrypter returns a session encrypter for peerPublic.
@@ -205,6 +185,7 @@ func NewHybridEncrypter(peerPublic HybridPublicKey) (*HybridEncrypter, error) {
 	return &HybridEncrypter{
 		peerPublic: peerPublic,
 		refSIDs:    make(map[string]struct{}),
+		refPairs:   make(map[sessionNonceKey]struct{}),
 	}, nil
 }
 
@@ -215,41 +196,82 @@ func (e *HybridEncrypter) initSession() error {
 			e.initErr = err
 			return
 		}
-		block, err := aes.NewCipher(dek)
-		if err != nil {
-			e.initErr = err
-			return
-		}
-		aead, err := cipher.NewGCM(block)
-		if err != nil {
-			e.initErr = err
-			return
-		}
-		e.session = sess
-		e.aead = aead
-		e.used = true
+		e.initErr = e.useSession(sess, dek)
 	})
 	return e.initErr
 }
 
+// useSession installs sess and its exported data key as this encrypter's
+// session. It must only run inside e.once: initSession does so with a fresh
+// encapsulation, and known-answer tests do so with a fixed one so that they
+// exercise the same sealing code as the production writer.
+func (e *HybridEncrypter) useSession(sess Session, dek []byte) error {
+	if len(dek) != hybridDataKeySize {
+		return fmt.Errorf("invalid data key length")
+	}
+	block, err := aes.NewCipher(dek)
+	if err != nil {
+		return err
+	}
+	aead, err := cipher.NewGCM(block)
+	if err != nil {
+		return err
+	}
+	e.session = sess
+	e.aead = aead
+	e.used = true
+	return nil
+}
+
 // Encrypt encrypts plaintext into EJ[2:<sid>:<n>:<ct>]. Existing valid
-// EJ[2:...] values are preserved and their session IDs recorded. Any EJ[1:...]
-// or unknown EJ[...] schema in a v2 document is refused.
+// EJ[2:...] values are preserved and their session IDs recorded; one that
+// could not be decrypted (see retain) is refused. Any EJ[1:...] or unknown
+// EJ[...] schema in a v2 document is refused.
 func (e *HybridEncrypter) Encrypt(message []byte) ([]byte, error) {
 	if ver, err := BoxedMessageVersion(message); err == nil {
 		if ver != SchemaVersionHybrid {
 			return nil, fmt.Errorf("v2 document cannot contain EJ[%d:...] values", ver)
 		}
-		sid, _, _, err := loadHybridBoxedMessage(message)
+		sid, n, ct, err := loadHybridBoxedMessage(message)
 		if err != nil {
 			return nil, err
 		}
-		e.refMu.Lock()
-		e.refSIDs[sid] = struct{}{}
-		e.refMu.Unlock()
+		if err := e.retain(sid, n, ct); err != nil {
+			return nil, err
+		}
 		return message, nil
 	}
 	return e.EncryptPlaintext(message)
+}
+
+// retain records an existing EJ[2:...] value that Encrypt keeps as it is, and
+// refuses one that HybridDecrypter is bound to refuse. Neither check needs the
+// private key.
+//
+// A ciphertext shorter than the AES-GCM tag cannot be authenticated; one of
+// exactly the tag length is an encrypted empty string and is kept.
+//
+// A (sid, n) pair names one nonce under one session key. HybridDecrypter
+// refuses a document in which a pair occurs twice, whether or not the two
+// values are the same bytes, so the pair is compared by its parsed counter.
+// The same counter under another session is a different pair. Values sealed in
+// this run cannot repeat a retained pair: their session ID is derived from an
+// encapsulation made after the document was read.
+func (e *HybridEncrypter) retain(sid string, n uint64, ct []byte) error {
+	if len(ct) < hybridTagSize {
+		return fmt.Errorf("truncated v2 value (%s:%d): ciphertext is shorter than its %d-byte authentication tag; restore the value or replace it with its plaintext", sid, n, hybridTagSize)
+	}
+
+	e.refMu.Lock()
+	defer e.refMu.Unlock()
+
+	pair := sessionNonceKey{sid: sid, n: n}
+	if _, dup := e.refPairs[pair]; dup {
+		return fmt.Errorf("duplicate v2 nonce (%s:%d): an encrypted value may appear only once per document; replace each extra copy with its plaintext", sid, n)
+	}
+	e.refPairs[pair] = struct{}{}
+	e.refSIDs[sid] = struct{}{}
+	return nil
 }
 
 // EncryptPlaintext always encrypts message under the session key (used by

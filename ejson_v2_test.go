@@ -281,15 +281,8 @@ func TestV2KnownAnswerTestVectors(t *testing.T) {
 		t.Fatal("exported session data key mismatch")
 	}
 
-	for _, v := range vec.Values {
-		gotCT, err := crypto.EncryptValueWithSessionKey(vec.SessionID, v.Counter, dek, []byte(v.Plaintext))
-		if err != nil {
-			t.Fatalf("EncryptValueWithSessionKey(%s): %v", v.Name, err)
-		}
-		if string(gotCT) != v.Ciphertext {
-			t.Fatalf("value %s ciphertext mismatch:\ngot:  %s\nwant: %s", v.Name, gotCT, v.Ciphertext)
-		}
-	}
+	// The value ciphertexts are reproduced through the production encrypter in
+	// crypto.TestHybridKnownAnswerEncryption.
 
 	var dec bytes.Buffer
 	if err := Decrypt(bytes.NewReader(vec.Document), &dec, "", vec.PrivateKey); err != nil {

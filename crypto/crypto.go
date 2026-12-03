@@ -116,10 +116,20 @@ func (e *Encrypter) encrypt(message []byte) (*boxedMessage, error) {
 // nonce or public key out-of-band, as it includes both. This is not less
 // secure, it just doesn't allow for authorizing the encryptor. That's fine,
 // since authorization isn't a desired property of this particular cryptosystem.
+//
+// A message that already looks like a v1 boxed message is returned unchanged,
+// which is what makes encrypting a file idempotent.
 func (e *Encrypter) Encrypt(message []byte) ([]byte, error) {
-	if IsBoxedMessage(message) {
+	if isLegacyBoxedMessage(message) {
 		return message, nil
 	}
+	return e.EncryptPlaintext(message)
+}
+
+// EncryptPlaintext always seals message, even when its bytes look like a boxed
+// message. Use it for values known to be plaintext, such as the output of
+// decryption during re-encryption.
+func (e *Encrypter) EncryptPlaintext(message []byte) ([]byte, error) {
 	boxedMessage, err := e.encrypt(message)
 	if err != nil {
 		return nil, err

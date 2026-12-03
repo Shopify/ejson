@@ -3,6 +3,7 @@ package crypto
 import (
 	"encoding/base64"
 	"fmt"
+	"regexp"
 	"strconv"
 	"strings"
 )
@@ -11,6 +12,13 @@ const (
 	boxedMessagePrefix = "EJ["
 	boxedMessageSuffix = "]"
 )
+
+// legacyMessageParser is the already-boxed test that v1 encryption has always
+// used. Ordinary v1 encryption must keep skipping exactly the strings it
+// matches and sealing every other string, so it is intentionally no stricter
+// (it ignores the version digit and does not decode the fields) and no looser
+// than before v2 existed.
+var legacyMessageParser = regexp.MustCompile("\\AEJ\\[(\\d):([A-Za-z0-9+=/]{44}):([A-Za-z0-9+=/]{32}):(.+)\\]\\z")
 
 // boxedMessage dumps and loads the v1 wire format for encrypted messages. The
 // schema is fairly simple:
@@ -32,28 +40,29 @@ type boxedMessage struct {
 }
 
 // IsBoxedMessage tests whether a value is formatted using a supported boxed
-// message format (v1 or v2).
+// message format: the legacy v1 test, or a structurally valid v2 value.
 func IsBoxedMessage(data []byte) bool {
-	version, fields, err := parseBoxedEnvelope(data)
-	if err != nil {
-		return false
-	}
+	return isLegacyBoxedMessage(data) || IsHybridBoxedMessage(data)
+}
 
-	switch version {
-	case SchemaVersionLegacy:
-		return len(fields) == 3 &&
-			len(fields[0]) == base64.StdEncoding.EncodedLen(32) &&
-			len(fields[1]) == base64.StdEncoding.EncodedLen(24) &&
-			fields[2] != ""
-	case SchemaVersionHybrid:
-		if len(fields) != 3 || !isValidSessionID(fields[0]) || fields[2] == "" {
-			return false
-		}
-		_, err := parseCounter(fields[1])
-		return err == nil
-	default:
+// isLegacyBoxedMessage reports whether v1 encryption treats data as already
+// encrypted.
+func isLegacyBoxedMessage(data []byte) bool {
+	return legacyMessageParser.Match(data)
+}
+
+// IsHybridBoxedMessage tests whether a value is a structurally valid v2
+// EJ[2:<sid>:<n>:<ct>] value. It never overlaps with the legacy v1 test.
+func IsHybridBoxedMessage(data []byte) bool {
+	version, fields, err := parseBoxedEnvelope(data)
+	if err != nil || version != SchemaVersionHybrid {
 		return false
 	}
+	if len(fields) != 3 || !isValidSessionID(fields[0]) || fields[2] == "" {
+		return false
+	}
+	_, err = parseCounter(fields[1])
+	return err == nil
 }
 
 // BoxedMessageVersion returns the schema version of an EJ[...] value, or an

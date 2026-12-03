@@ -180,7 +180,10 @@ of:
    `EJ[2:<sid>:<n>:<ct_b64>]` where `n` is a non-negative integer counter
    encoded as a 12-byte big-endian AES-256-GCM nonce and AAD is
    `EJ[2:<sid>:<n>:`. A `v2` file refuses `EJ[1:...]` values (and vice versa),
-   and duplicate `(sid, n)` pairs are refused on decrypt. Migrate a whole file
+   and duplicate `(sid, n)` pairs are refused on decrypt. `ejson encrypt`
+   refuses to keep an existing `v2` value that could not be decrypted: a
+   second value with the same `(sid, n)`, including an exact copy, or a
+   ciphertext shorter than the 16-byte authentication tag. Migrate a whole file
    from `v1` to `v2` or compact sessions with
    `ejson reencrypt --to-public-key <v2_pub> <file>`. Cross-language
    known-answer test vectors live in `testdata/v2_vectors.json`.

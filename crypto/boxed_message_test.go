@@ -34,6 +34,10 @@ func TestBoxedMessageRoundtripping(t *testing.T) {
 			So(IsBoxedMessage([]byte("nope")), ShouldBeFalse)
 			So(IsBoxedMessage([]byte("EJ[]")), ShouldBeFalse)
 			So(IsBoxedMessage([]byte("EJ[1:12345678901234567890123456789012345678901234:12345678901234567890123456789012:a]")), ShouldBeTrue) // we could be stricter than this.
+			So(IsBoxedMessage([]byte("EJ[1:1234567890123456789012345678901234567890123!:12345678901234567890123456789012:a]")), ShouldBeFalse)
+			So(IsBoxedMessage([]byte("EJ[1:not-a-box]")), ShouldBeFalse)
+			So(IsBoxedMessage([]byte("EJ[2:0123456789abcdef0123456789abcdef:0:AAAA]")), ShouldBeTrue)
+			So(IsHybridBoxedMessage([]byte(wire)), ShouldBeFalse)
 		})
 	})
 }

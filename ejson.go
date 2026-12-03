@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"sort"
 	"strings"
 
 	"github.com/Shopify/ejson/crypto"
@@ -78,22 +79,25 @@ func encryptBytes(data []byte, forceEncrypt bool) ([]byte, error) {
 		}
 		encrypter := myKP.Encrypter(pub.Key)
 		action := func(msg []byte) ([]byte, error) {
-			if !forceEncrypt {
-				if ver, err := crypto.BoxedMessageVersion(msg); err == nil {
-					if ver != crypto.SchemaVersionLegacy {
-						return nil, fmt.Errorf("v1 document cannot contain EJ[%d:...] values", ver)
-					}
-					return msg, nil
-				}
+			// A well-formed v2 value does not belong in a v1 document. Every
+			// other string keeps the legacy v1 behavior: Encrypter.Encrypt
+			// skips what v1 has always treated as boxed and seals the rest.
+			if crypto.IsHybridBoxedMessage(msg) {
+				return nil, fmt.Errorf("v1 document cannot contain EJ[%d:...] values", crypto.SchemaVersionHybrid)
 			}
 			return encrypter.Encrypt(msg)
+		}
+		if forceEncrypt {
+			// Every value is known plaintext, whatever it looks like.
+			action = encrypter.EncryptPlaintext
 		}
 		walker := json.Walker{Action: action}
 		return walker.Walk(data)
 
 	case crypto.HybridPublicKey:
-		// Validate any existing _ejson_v2_session_<sid> fields upfront.
-		if _, err := json.ExtractSessions(data); err != nil {
+		// Refuse a malformed _ejson_v2_session_<sid> field upfront, including
+		// one that would otherwise be pruned below.
+		if _, err := json.SessionsForWrite(data); err != nil {
 			return nil, err
 		}
 
@@ -112,7 +116,8 @@ func encryptBytes(data []byte, forceEncrypt bool) ([]byte, error) {
 		}
 
 		// Write the new session field if any value was encrypted in this run.
-		if sess, ok := encrypter.Session(); ok {
+		referenced := encrypter.ReferencedSessions()
+		if sess, hasNewSession := encrypter.Session(); hasNewSession {
 			newdata, err = json.InsertTopLevelStringAfterPrefix(
 				newdata,
 				crypto.SessionFieldPrefix,
@@ -126,7 +131,6 @@ func encryptBytes(data []byte, forceEncrypt bool) ([]byte, error) {
 		}
 
 		// Prune any session fields that no value refers to (PQC-9 Decision 4).
-		referenced := encrypter.ReferencedSessions()
 		newdata, err = json.DeleteTopLevelFieldsByPrefix(newdata, crypto.SessionFieldPrefix, func(fieldName string) bool {
 			sid := strings.TrimPrefix(fieldName, crypto.SessionFieldPrefix)
 			_, ok := referenced[sid]
@@ -135,11 +139,54 @@ func encryptBytes(data []byte, forceEncrypt bool) ([]byte, error) {
 		if err != nil {
 			return nil, err
 		}
+		if err := checkHybridOutput(newdata, pub, referenced); err != nil {
+			return nil, err
+		}
 		return newdata, nil
 
 	default:
 		return nil, fmt.Errorf("unsupported key scheme")
 	}
+}
+
+// checkHybridOutput reads the v2 document that is about to be written the way
+// Decrypt will, and refuses it unless it is still addressed to pub and holds a
+// valid session record for every session its values refer to.
+//
+// The input alone cannot tell: the walker picks the values to transform by the
+// raw first byte of a field name, while these readers decode the name first.
+// A _public_key or session field whose leading underscore is JSON-escaped is
+// metadata to the readers and has just been sealed as a secret by the walker.
+func checkHybridOutput(out []byte, pub crypto.HybridPublicKey, referenced map[string]struct{}) error {
+	outKey, err := json.ExtractCryptoPublicKey(out)
+	if err != nil || outKey.String() != pub.String() {
+		return fmt.Errorf("encrypted v2 document would be unreadable: %w", json.ErrPublicKeyInvalid)
+	}
+	sessions, err := json.SessionsForWrite(out)
+	if err != nil {
+		return fmt.Errorf("encrypted v2 document would be unreadable: %w", err)
+	}
+	return checkSessionsPresent(referenced, sessions)
+}
+
+// checkSessionsPresent returns an error naming every referenced session ID
+// that has no record in present.
+func checkSessionsPresent(referenced map[string]struct{}, present []crypto.Session) error {
+	have := make(map[string]struct{}, len(present))
+	for _, sess := range present {
+		have[sess.ID] = struct{}{}
+	}
+	var missing []string
+	for sid := range referenced {
+		if _, ok := have[sid]; !ok {
+			missing = append(missing, sid)
+		}
+	}
+	if len(missing) == 0 {
+		return nil
+	}
+	sort.Strings(missing)
+	return fmt.Errorf("missing v2 session %s", strings.Join(missing, ", "))
 }
 
 // EncryptFileInPlace encrypts any unencrypted fields in filePath in place.
@@ -150,12 +197,52 @@ func EncryptFileInPlace(filePath string) (int, error) {
 }
 
 // Reencrypt decrypts all values in 'in', optionally switches _public_key to
-// newPublicKey (for whole-file v1 -> v2 migration or key rotation), strips old
-// v2 session fields, and re-encrypts every value under a single fresh session.
+// newPublicKey (for whole-file v1 -> v2 migration or key rotation), and
+// re-encrypts every value for the resulting recipient. For a v2 input, the old
+// session fields are replaced by a single fresh session.
+//
+// Nothing is written to 'out' if the input is refused: when _public_key
+// appears more than once, or when a v1 input being migrated to v2 already uses
+// the _ejson_v2_session_ prefix for its own top-level fields.
 func Reencrypt(in io.Reader, out io.Writer, keydir, userSuppliedPrivateKey, newPublicKey string) (int, error) {
 	data, err := io.ReadAll(in)
 	if err != nil {
 		return -1, err
+	}
+
+	sourceKey, err := json.ExtractCryptoPublicKey(data)
+	if err != nil {
+		return -1, err
+	}
+	targetKey := sourceKey
+	if newPublicKey != "" {
+		if targetKey, err = crypto.ParsePublicKeyString(newPublicKey); err != nil {
+			return -1, json.ErrPublicKeyInvalid
+		}
+	}
+	_, sourceIsV2 := sourceKey.(crypto.HybridPublicKey)
+	_, targetIsV2 := targetKey.(crypto.HybridPublicKey)
+
+	fieldNames, err := json.TopLevelFieldNames(data)
+	if err != nil {
+		return -1, err
+	}
+	publicKeyFields := 0
+	for _, name := range fieldNames {
+		if name == json.PublicKeyField {
+			publicKeyFields++
+		}
+		// _ejson_v2_session_ fields are ordinary application data in a v1
+		// document. Keep them on v1 -> v1 rotation; a v2 document has no
+		// room for them, so refuse the migration rather than drop them.
+		if !sourceIsV2 && targetIsV2 && strings.HasPrefix(name, crypto.SessionFieldPrefix) {
+			return -1, fmt.Errorf("cannot migrate to v2: %w: %q", json.ErrSessionFieldCollision, name)
+		}
+	}
+	// The key reader and the key editor disagree on which duplicate wins, so
+	// a rotation could leave the old recipient in effect.
+	if publicKeyFields > 1 {
+		return -1, json.ErrPublicKeyDuplicate
 	}
 
 	var decrypted bytes.Buffer
@@ -164,14 +251,12 @@ func Reencrypt(in io.Reader, out io.Writer, keydir, userSuppliedPrivateKey, newP
 	}
 
 	clean := decrypted.Bytes()
-	clean, err = json.DeleteTopLevelFieldsByPrefix(clean, crypto.SessionFieldPrefix, nil)
-	if err != nil {
-		return -1, err
+	if sourceIsV2 {
+		if clean, err = json.DeleteSessions(clean); err != nil {
+			return -1, err
+		}
 	}
 	if newPublicKey != "" {
-		if _, err := crypto.ParsePublicKeyString(newPublicKey); err != nil {
-			return -1, json.ErrPublicKeyInvalid
-		}
 		clean, err = json.SetTopLevelStringField(clean, "", json.PublicKeyField, newPublicKey)
 		if err != nil {
 			return -1, err
