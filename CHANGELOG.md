@@ -1,3 +1,7 @@
+# 1.6.2
+
+* Publish the Ruby gem alongside the Go 1.27.4 and `golang.org/x/crypto` v0.59.0 binaries after bumping the release workflow's `.ruby-version` to 3.3.12 (#268).
+
 # 1.6.1
 
 * Security: release binaries are built with Go 1.27.4 and golang.org/x/crypto v0.59.0. This fixes the Go standard library and golang.org/x/crypto advisories that `govulncheck -mode=binary` reports for 1.6.0.
