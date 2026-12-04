@@ -118,3 +118,126 @@ func TestReencryptSealsPlaintextShapedLikeRefusedV2Values(t *testing.T) {
 		source = target
 	}
 }
+
+// Pruning must keep any v2 session referenced by an EJ[2:...] value under an
+// underscore-prefixed key (which Walker skips), both on no-op encrypt and when
+// adding new plaintext values.
+func TestV2EncryptPruningPreservesSkippedSessionReferences(t *testing.T) {
+	key := newTestKey(t, "v2")
+
+	t.Run("rename_to_underscore_and_back", func(t *testing.T) {
+		path := writeTestDoc(t, fmt.Sprintf("{\n  \"_public_key\": %q,\n  \"a\": \"synthetic-secret\"\n}\n", key.pub))
+		if _, err := EncryptFileInPlace(path); err != nil {
+			t.Fatal(err)
+		}
+		encrypted := string(readTestDoc(t, path))
+		renamed := strings.Replace(encrypted, `"a":`, `"_a":`, 1)
+		path = writeTestDoc(t, renamed)
+
+		if _, err := EncryptFileInPlace(path); err != nil {
+			t.Fatalf("EncryptFileInPlace after rename to _a: %v", err)
+		}
+		if after := string(readTestDoc(t, path)); after != renamed {
+			t.Fatalf("session referenced by _a was pruned or modified:\n%s", after)
+		}
+
+		// Renaming _a back to a must still encrypt and decrypt cleanly.
+		restored := strings.Replace(string(readTestDoc(t, path)), `"_a":`, `"a":`, 1)
+		path = writeTestDoc(t, restored)
+		if _, err := EncryptFileInPlace(path); err != nil {
+			t.Fatalf("EncryptFileInPlace after rename back to a: %v", err)
+		}
+		if got := decryptedFields(t, path, key); got["a"] != "synthetic-secret" {
+			t.Fatalf("decrypted fields: got %#v, want a=synthetic-secret", got)
+		}
+	})
+
+	t.Run("backup_with_new_plaintext_and_stale_session", func(t *testing.T) {
+		// Session 1 seals "backup"; session 2 seals "stale".
+		path := writeTestDoc(t, fmt.Sprintf("{\n  \"_public_key\": %q,\n  \"backup\": \"synthetic-backup\"\n}\n", key.pub))
+		if _, err := EncryptFileInPlace(path); err != nil {
+			t.Fatal(err)
+		}
+		afterS1 := string(readTestDoc(t, path))
+		withStale := strings.Replace(afterS1, "\n}\n", ",\n  \"stale\": \"synthetic-stale\"\n}\n", 1)
+		path = writeTestDoc(t, withStale)
+		if _, err := EncryptFileInPlace(path); err != nil {
+			t.Fatal(err)
+		}
+		twoSessions := string(readTestDoc(t, path))
+		var m1, m2 map[string]string
+		if err := stdjson.Unmarshal([]byte(afterS1), &m1); err != nil {
+			t.Fatal(err)
+		}
+		if err := stdjson.Unmarshal([]byte(twoSessions), &m2); err != nil {
+			t.Fatal(err)
+		}
+		backupSID, _, _ := splitV2Value(t, m1["backup"])
+		staleSID, _, _ := splitV2Value(t, m2["stale"])
+
+		// Move "backup" under "_backup", drop "stale", and add a new plaintext field.
+		edited := strings.Replace(twoSessions, `"backup":`, `"_backup":`, 1)
+		edited = strings.Replace(edited, fmt.Sprintf(",\n  \"stale\": %q", m2["stale"]), ",\n  \"added\": \"synthetic-added\"", 1)
+		path = writeTestDoc(t, edited)
+		if _, err := EncryptFileInPlace(path); err != nil {
+			t.Fatalf("EncryptFileInPlace: %v", err)
+		}
+		out := string(readTestDoc(t, path))
+		if !strings.Contains(out, "_ejson_v2_session_"+backupSID) {
+			t.Fatalf("session %s referenced by _backup was pruned:\n%s", backupSID, out)
+		}
+		if strings.Contains(out, "_ejson_v2_session_"+staleSID) {
+			t.Fatalf("unreferenced session %s was not pruned:\n%s", staleSID, out)
+		}
+		if got := decryptedFields(t, path, key); got["added"] != "synthetic-added" || got["_backup"] != m1["backup"] {
+			t.Fatalf("unexpected decrypted fields: %#v", got)
+		}
+
+		// Promoting _backup back to backup decrypts both secrets.
+		promoted := strings.Replace(out, `"_backup":`, `"backup":`, 1)
+		path = writeTestDoc(t, promoted)
+		if got := decryptedFields(t, path, key); got["backup"] != "synthetic-backup" || got["added"] != "synthetic-added" {
+			t.Fatalf("promoted backup did not decrypt cleanly: %#v", got)
+		}
+	})
+
+	t.Run("nested_and_array_skipped_values", func(t *testing.T) {
+		path := writeTestDoc(t, fmt.Sprintf("{\n  \"_public_key\": %q,\n  \"one\": \"secret-one\",\n  \"two\": \"secret-two\"\n}\n", key.pub))
+		if _, err := EncryptFileInPlace(path); err != nil {
+			t.Fatal(err)
+		}
+		enc := string(readTestDoc(t, path))
+		var fields map[string]string
+		if err := stdjson.Unmarshal([]byte(enc), &fields); err != nil {
+			t.Fatal(err)
+		}
+		sid, _, _ := splitV2Value(t, fields["one"])
+		sessField := "_ejson_v2_session_" + sid
+
+		for _, tc := range []struct {
+			name string
+			doc  string
+		}{
+			{
+				"nested_object",
+				fmt.Sprintf("{\n  \"_public_key\": %q,\n  %q: %q,\n  \"nested\": {\n    \"_backup\": %q\n  },\n  \"fresh\": \"plain\"\n}\n",
+					key.pub, sessField, fields[sessField], fields["one"]),
+			},
+			{
+				"skipped_array",
+				fmt.Sprintf("{\n  \"_public_key\": %q,\n  %q: %q,\n  \"_backups\": [%q],\n  \"fresh\": \"plain\"\n}\n",
+					key.pub, sessField, fields[sessField], fields["two"]),
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				p := writeTestDoc(t, tc.doc)
+				if _, err := EncryptFileInPlace(p); err != nil {
+					t.Fatalf("EncryptFileInPlace: %v", err)
+				}
+				if out := string(readTestDoc(t, p)); !strings.Contains(out, sessField) {
+					t.Fatalf("session %s was pruned despite skipped reference:\n%s", sid, out)
+				}
+			})
+		}
+	})
+}

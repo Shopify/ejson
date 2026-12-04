@@ -226,15 +226,115 @@ func TestReencryptV2RemovesOnlyVerifiedSessions(t *testing.T) {
 	}
 
 	t.Run("unverified_duplicate_is_refused", func(t *testing.T) {
-		// The last occurrence is the real record, so the document decrypts.
 		field := `"` + sessions[0].FieldName() + `"`
 		path := writeTestDoc(t, strings.Replace(string(encrypted), field, field+`: "not-a-session",`+"\n  "+field, 1))
-		if got := decryptedFields(t, path, source); !reflect.DeepEqual(got, want) {
-			t.Fatalf("fixture does not decrypt to the original fields: %#v", got)
-		}
+		assertRefused(t, path, ejsonjson.ErrSessionInvalid, func() (int, error) {
+			_, err := DecryptFile(path, source.keydir, "")
+			return 0, err
+		})
 		assertRefused(t, path, ejsonjson.ErrSessionInvalid, func() (int, error) {
 			return ReencryptFileInPlace(path, source.keydir, "", newTestKey(t, "v2").pub)
 		})
+	})
+
+	t.Run("valid_duplicate_is_refused", func(t *testing.T) {
+		field := fmt.Sprintf("%q: %q", sessions[0].FieldName(), sessions[0].EncBase64())
+		path := writeTestDoc(t, strings.Replace(string(encrypted), "{\n", "{\n  "+field+",\n", 1))
+		assertRefused(t, path, ejsonjson.ErrSessionDuplicate, func() (int, error) {
+			_, err := DecryptFile(path, source.keydir, "")
+			return 0, err
+		})
+		assertRefused(t, path, ejsonjson.ErrSessionDuplicate, func() (int, error) {
+			return ReencryptFileInPlace(path, source.keydir, "", newTestKey(t, "v2").pub)
+		})
+	})
+}
+
+func TestReencryptV2RefusesSkippedFieldReferencingRemovedSession(t *testing.T) {
+	source := newTestKey(t, "v2")
+	otherV2 := newTestKey(t, "v2")
+	v1Target := newTestKey(t, "v1")
+
+	seedPath := writeTestDoc(t, fmt.Sprintf("{\n  \"_public_key\": %q,\n  \"password\": \"synthetic-password\"\n}\n", source.pub))
+	if _, err := EncryptFileInPlace(seedPath); err != nil {
+		t.Fatal(err)
+	}
+	encrypted := string(readTestDoc(t, seedPath))
+	sessions, err := ejsonjson.ExtractSessions([]byte(encrypted))
+	if err != nil || len(sessions) != 1 {
+		t.Fatalf("expected one session, got %d (err=%v)", len(sessions), err)
+	}
+	var fields map[string]string
+	if err := stdjson.Unmarshal([]byte(encrypted), &fields); err != nil {
+		t.Fatal(err)
+	}
+	ct := fields["password"]
+	sid := sessions[0].ID
+
+	// Build documents where a skipped (_-prefixed) field holds an EJ[2:] value
+	// pointing at a session that Reencrypt would delete.
+	onlyBackup := strings.Replace(encrypted, `"password":`, `"_backup":`, 1)
+	withBackup := strings.Replace(encrypted, "\n}\n", fmt.Sprintf(",\n  \"_backup\": %q\n}\n", ct), 1)
+	nestedBackup := strings.Replace(encrypted, "\n}\n", fmt.Sprintf(",\n  \"nested\": {\n    \"_backup\": %q\n  }\n}\n", ct), 1)
+	arrayBackup := strings.Replace(encrypted, "\n}\n", fmt.Sprintf(",\n  \"_backups\": [%q]\n}\n", ct), 1)
+
+	for _, tc := range []struct {
+		name    string
+		doc     string
+		wantKey string
+	}{
+		{"only_backup", onlyBackup, "_backup"},
+		{"active_and_backup", withBackup, "_backup"},
+		{"nested_backup", nestedBackup, "nested._backup"},
+		{"array_backup", arrayBackup, "_backups"},
+	} {
+		for _, mode := range []struct {
+			name      string
+			targetPub string
+		}{
+			{"compact", ""},
+			{"rotate_v2", otherV2.pub},
+			{"downgrade_v1", v1Target.pub},
+		} {
+			t.Run(tc.name+"/"+mode.name, func(t *testing.T) {
+				path := writeTestDoc(t, tc.doc)
+				before := readTestDoc(t, path)
+				_, err := ReencryptFileInPlace(path, source.keydir, "", mode.targetPub)
+				if err == nil {
+					t.Fatal("expected ReencryptFileInPlace to refuse dropping a referenced session")
+				}
+				if !strings.Contains(err.Error(), tc.wantKey) || !strings.Contains(err.Error(), sid) {
+					t.Fatalf("error %q should name key %q and session %q", err.Error(), tc.wantKey, sid)
+				}
+				if strings.Contains(err.Error(), ct) {
+					t.Fatalf("refusal error disclosed ciphertext: %q", err.Error())
+				}
+				if after := readTestDoc(t, path); !bytes.Equal(after, before) {
+					t.Fatalf("refused file changed:\n%s", after)
+				}
+				var out bytes.Buffer
+				if _, err := Reencrypt(strings.NewReader(tc.doc), &out, source.keydir, "", mode.targetPub); err == nil || out.Len() != 0 {
+					t.Fatalf("Reencrypt wrote %d bytes (err=%v), want refusal without output", out.Len(), err)
+				}
+			})
+		}
+	}
+
+	// A skipped field whose EJ[2:...] string does not point at any session in
+	// the document (e.g. a documentation example) must not block reencrypt.
+	t.Run("unrelated_example_does_not_block", func(t *testing.T) {
+		otherSID := strings.Repeat("0", 32)
+		if otherSID == sid {
+			otherSID = strings.Repeat("1", 32)
+		}
+		doc := strings.Replace(encrypted, "\n}\n", fmt.Sprintf(",\n  \"_example\": \"EJ[2:%s:0:AAAA]\"\n}\n", otherSID), 1)
+		path := writeTestDoc(t, doc)
+		if _, err := ReencryptFileInPlace(path, source.keydir, "", otherV2.pub); err != nil {
+			t.Fatalf("ReencryptFileInPlace refused unrelated example: %v", err)
+		}
+		if got := decryptedFields(t, path, otherV2); got["password"] != "synthetic-password" || got["_example"] != fmt.Sprintf("EJ[2:%s:0:AAAA]", otherSID) {
+			t.Fatalf("unexpected decrypted fields: %#v", got)
+		}
 	})
 }
 

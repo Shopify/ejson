@@ -93,7 +93,8 @@ func encryptBytes(data []byte, forceEncrypt bool) ([]byte, error) {
 
 	case crypto.HybridPublicKey:
 		// Validate even session fields that will be pruned.
-		if _, err := json.SessionsForWrite(data); err != nil {
+		existingSessions, err := json.ExtractSessions(data)
+		if err != nil {
 			return nil, err
 		}
 
@@ -119,13 +120,33 @@ func encryptBytes(data []byte, forceEncrypt bool) ([]byte, error) {
 			}
 		}
 
-		newdata, err = json.DeleteTopLevelFieldsByPrefix(newdata, crypto.SessionFieldPrefix, func(fieldName string) bool {
-			sid := strings.TrimPrefix(fieldName, crypto.SessionFieldPrefix)
-			_, ok := referenced[sid]
-			return ok
-		})
-		if err != nil {
-			return nil, err
+		var pruneCandidates bool
+		for _, s := range existingSessions {
+			if _, ok := referenced[s.ID]; !ok {
+				pruneCandidates = true
+				break
+			}
+		}
+		if pruneCandidates {
+			skippedRefs, err := json.SkippedHybridSessionRefs(newdata)
+			if err != nil {
+				return nil, err
+			}
+			skippedSessions := make(map[string]struct{}, len(skippedRefs))
+			for _, ref := range skippedRefs {
+				skippedSessions[ref.SessionID] = struct{}{}
+			}
+			newdata, err = json.DeleteTopLevelFieldsByPrefix(newdata, crypto.SessionFieldPrefix, func(fieldName string) bool {
+				sid := strings.TrimPrefix(fieldName, crypto.SessionFieldPrefix)
+				if _, ok := referenced[sid]; ok {
+					return true
+				}
+				_, ok := skippedSessions[sid]
+				return ok
+			})
+			if err != nil {
+				return nil, err
+			}
 		}
 		if err := checkHybridOutput(newdata, pub, referenced); err != nil {
 			return nil, err
@@ -144,7 +165,7 @@ func checkHybridOutput(out []byte, pub crypto.HybridPublicKey, referenced map[st
 	if err != nil || outKey.String() != pub.String() {
 		return fmt.Errorf("encrypted v2 document would be unreadable: %w", json.ErrPublicKeyInvalid)
 	}
-	sessions, err := json.SessionsForWrite(out)
+	sessions, err := json.ExtractSessions(out)
 	if err != nil {
 		return fmt.Errorf("encrypted v2 document would be unreadable: %w", err)
 	}
@@ -184,8 +205,9 @@ func EncryptFileInPlace(filePath string) (int, error) {
 // session fields are replaced by a single fresh session.
 //
 // Nothing is written to 'out' if the input is refused: when _public_key
-// appears more than once, or when a v1 input being migrated to v2 already uses
-// the _ejson_v2_session_ prefix for its own top-level fields.
+// appears more than once, when a v1 input being migrated to v2 already uses
+// the _ejson_v2_session_ prefix for its own top-level fields, or when a v2
+// input has a skipped (_-prefixed) field referencing a session being removed.
 func Reencrypt(in io.Reader, out io.Writer, keydir, userSuppliedPrivateKey, newPublicKey string) (int, error) {
 	data, err := io.ReadAll(in)
 	if err != nil {
@@ -207,6 +229,15 @@ func Reencrypt(in io.Reader, out io.Writer, keydir, userSuppliedPrivateKey, newP
 
 	if err := json.CheckRotationFields(data, !sourceIsV2 && targetIsV2); err != nil {
 		return -1, err
+	}
+	if sourceIsV2 {
+		sessions, err := json.ExtractSessions(data)
+		if err != nil {
+			return -1, err
+		}
+		if err := checkNoSkippedSessionRefs(data, sessions); err != nil {
+			return -1, err
+		}
 	}
 
 	var decrypted bytes.Buffer
@@ -232,6 +263,28 @@ func Reencrypt(in io.Reader, out io.Writer, keydir, userSuppliedPrivateKey, newP
 		return -1, err
 	}
 	return out.Write(newdata)
+}
+
+// checkNoSkippedSessionRefs refuses to drop v2 session records that are still
+// referenced by EJ[2:...] values under underscore-prefixed keys skipped by Walker.
+func checkNoSkippedSessionRefs(data []byte, sessions []crypto.Session) error {
+	if len(sessions) == 0 {
+		return nil
+	}
+	removing := make(map[string]struct{}, len(sessions))
+	for _, sess := range sessions {
+		removing[sess.ID] = struct{}{}
+	}
+	refs, err := json.SkippedHybridSessionRefs(data)
+	if err != nil {
+		return err
+	}
+	for _, ref := range refs {
+		if _, ok := removing[ref.SessionID]; ok {
+			return fmt.Errorf("cannot remove v2 session %s: skipped field %q still references it", ref.SessionID, ref.Path)
+		}
+	}
+	return nil
 }
 
 // ReencryptFileInPlace decrypts and re-encrypts filePath in place, optionally

@@ -263,6 +263,33 @@ func TestHybridRejectionsAndNonceReuse(t *testing.T) {
 	if err != nil || len(gotEmpty) != 0 {
 		t.Fatalf("decrypt empty: got %q, err=%v", gotEmpty, err)
 	}
+
+	// 9. Non-canonical version strings (e.g. EJ[02:...], EJ[+2:...]) are refused
+	// on decrypt and treated as plaintext on encrypt.
+	for _, prefix := range []string{"EJ[02:", "EJ[+2:"} {
+		nonCanonical := []byte(prefix + strings.TrimPrefix(string(ct), "EJ[2:"))
+		decNonCanonical, _ := NewHybridDecrypter(priv, []Session{sess})
+		if _, err := decNonCanonical.Decrypt(nonCanonical); err == nil {
+			t.Fatalf("Decrypt accepted non-canonical %s", prefix)
+		}
+		encNC, err := NewHybridEncrypter(pub)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sealed, err := encNC.Encrypt(nonCanonical)
+		if err != nil {
+			t.Fatalf("Encrypt(%s): %v", prefix, err)
+		}
+		if bytes.Equal(sealed, nonCanonical) {
+			t.Fatalf("Encrypt retained non-canonical %s instead of sealing it", prefix)
+		}
+		sessNC, _ := encNC.Session()
+		decNC, _ := NewHybridDecrypter(priv, []Session{sessNC})
+		got, err := decNC.Decrypt(sealed)
+		if err != nil || !bytes.Equal(got, nonCanonical) {
+			t.Fatalf("round-trip non-canonical %s: got %q err=%v", prefix, got, err)
+		}
+	}
 }
 
 func TestDeterministicDeriveKeypairAndSession(t *testing.T) {

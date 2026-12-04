@@ -43,24 +43,11 @@ func TestV2EncryptRefusesOutputWithUnreadableMetadata(t *testing.T) {
 	escapedSession := escape(encrypted, sessions[0].FieldName())
 	escapedKey := escape(encrypted, ejsonjson.PublicKeyField)
 
-	// A map-based reader sees only the final valid record in these documents.
-	// A writer must validate the other occurrence too, even if it will be pruned.
-	field := fmt.Sprintf("%q", sessions[0].FieldName())
-	valid := fmt.Sprintf("%s: %q", field, sessions[0].EncBase64())
-	invalid := field + `: "not-a-session"`
-	withFirst := func(doc, record string) string {
-		return strings.Replace(doc, "{\n", "{\n  "+record+",\n", 1)
-	}
 	for _, tc := range []struct {
 		name string
 		doc  string
 		want error
 	}{
-		{"invalid_duplicate_referenced", withFirst(encrypted, invalid), ejsonjson.ErrSessionInvalid},
-		{"invalid_duplicate_pruned", withFirst(withFirst(plaintext, valid), invalid), ejsonjson.ErrSessionInvalid},
-		// Both records start valid. The walker seals the first one's value
-		// because its name is escaped; only the final-output check can catch it.
-		{"duplicate_invalid_after_walk", withFirst(encrypted, escape(valid, sessions[0].FieldName())), ejsonjson.ErrSessionInvalid},
 		{"session_name_nothing_to_encrypt", escapedSession, ejsonjson.ErrSessionInvalid},
 		{"session_name_new_plaintext", addPlaintext(escapedSession), ejsonjson.ErrSessionInvalid},
 		{"public_key_name_nothing_to_encrypt", escapedKey, ejsonjson.ErrPublicKeyInvalid},
@@ -78,6 +65,36 @@ func TestV2EncryptRefusesOutputWithUnreadableMetadata(t *testing.T) {
 			path := writeTestDoc(t, tc.doc)
 			assertRefused(t, path, tc.want, func() (int, error) {
 				return EncryptFileInPlace(path)
+			})
+		})
+	}
+
+	// Both readers and writers refuse malformed or duplicate session records,
+	// even when a later occurrence is valid or the record would be pruned.
+	field := fmt.Sprintf("%q", sessions[0].FieldName())
+	valid := fmt.Sprintf("%s: %q", field, sessions[0].EncBase64())
+	invalid := field + `: "not-a-session"`
+	withFirst := func(doc, record string) string {
+		return strings.Replace(doc, "{\n", "{\n  "+record+",\n", 1)
+	}
+	for _, tc := range []struct {
+		name string
+		doc  string
+		want error
+	}{
+		{"invalid_duplicate_referenced", withFirst(encrypted, invalid), ejsonjson.ErrSessionInvalid},
+		{"invalid_duplicate_pruned", withFirst(withFirst(plaintext, valid), invalid), ejsonjson.ErrSessionInvalid},
+		{"valid_duplicate_referenced", withFirst(encrypted, valid), ejsonjson.ErrSessionDuplicate},
+		{"valid_duplicate_escaped", withFirst(encrypted, escape(valid, sessions[0].FieldName())), ejsonjson.ErrSessionDuplicate},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := writeTestDoc(t, tc.doc)
+			assertRefused(t, path, tc.want, func() (int, error) {
+				return EncryptFileInPlace(path)
+			})
+			assertRefused(t, path, tc.want, func() (int, error) {
+				_, err := DecryptFile(path, key.keydir, "")
+				return 0, err
 			})
 		})
 	}
@@ -130,4 +147,55 @@ func TestV2EncryptRefusesOutputWithUnreadableMetadata(t *testing.T) {
 			t.Fatalf("fields changed:\ngot:  %#v\nwant: %#v", got, wantV1)
 		}
 	})
+}
+
+// v2 documents fail closed on duplicate top-level _public_key fields for
+// encrypt, decrypt, and reencrypt alike, including escaped key spellings and
+// mixed v1/v2 duplicates.
+func TestV2RefusesDuplicatePublicKey(t *testing.T) {
+	v2 := newTestKey(t, "v2")
+	otherV2 := newTestKey(t, "v2")
+	v1 := newTestKey(t, "v1")
+
+	v2Path := writeTestDoc(t, fmt.Sprintf("{\n  \"_public_key\": %q,\n  \"password\": \"synthetic-password\"\n}\n", v2.pub))
+	if _, err := EncryptFileInPlace(v2Path); err != nil {
+		t.Fatal(err)
+	}
+	v2Encrypted := string(readTestDoc(t, v2Path))
+
+	v1Path := writeTestDoc(t, fmt.Sprintf("{\n  \"_public_key\": %q,\n  \"password\": \"synthetic-password\"\n}\n", v1.pub))
+	if _, err := EncryptFileInPlace(v1Path); err != nil {
+		t.Fatal(err)
+	}
+	v1Encrypted := string(readTestDoc(t, v1Path))
+
+	withFirst := func(doc, field string) string {
+		return strings.Replace(doc, "{\n", "{\n  "+field+",\n", 1)
+	}
+
+	for _, tc := range []struct {
+		name   string
+		doc    string
+		keydir string
+	}{
+		{"two_different_v2", withFirst(v2Encrypted, fmt.Sprintf(`"_public_key": %q`, otherV2.pub)), v2.keydir},
+		{"two_identical_v2", withFirst(v2Encrypted, fmt.Sprintf(`"_public_key": %q`, v2.pub)), v2.keydir},
+		{"escaped_v2", withFirst(v2Encrypted, fmt.Sprintf(`"_public_\u006bey": %q`, otherV2.pub)), v2.keydir},
+		{"v1_then_v2", withFirst(v2Encrypted, fmt.Sprintf(`"_public_key": %q`, v1.pub)), v2.keydir},
+		{"v2_then_v1", withFirst(v1Encrypted, fmt.Sprintf(`"_public_key": %q`, v2.pub)), v1.keydir},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := writeTestDoc(t, tc.doc)
+			assertRefused(t, path, ejsonjson.ErrPublicKeyDuplicate, func() (int, error) {
+				return EncryptFileInPlace(path)
+			})
+			assertRefused(t, path, ejsonjson.ErrPublicKeyDuplicate, func() (int, error) {
+				_, err := DecryptFile(path, tc.keydir, "")
+				return 0, err
+			})
+			assertRefused(t, path, ejsonjson.ErrPublicKeyDuplicate, func() (int, error) {
+				return ReencryptFileInPlace(path, tc.keydir, "", otherV2.pub)
+			})
+		})
+	}
 }

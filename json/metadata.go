@@ -107,8 +107,11 @@ func parseTopObject(data []byte) (topObject, error) {
 		case json.ScanObjectKey:
 			if depth == 1 && inKey {
 				inKey = false
+				trimmed := bytes.TrimSpace(data[keyStart:i])
 				var name string
-				if err := stdjson.Unmarshal(bytes.TrimSpace(data[keyStart:i]), &name); err != nil {
+				if len(trimmed) >= 2 && trimmed[0] == '"' && trimmed[len(trimmed)-1] == '"' && bytes.IndexByte(trimmed, '\\') < 0 {
+					name = string(trimmed[1 : len(trimmed)-1])
+				} else if err := stdjson.Unmarshal(trimmed, &name); err != nil {
 					return topObject{}, fmt.Errorf("invalid json")
 				}
 				cur = &topField{
@@ -125,10 +128,9 @@ func parseTopObject(data []byte) (topObject, error) {
 				finishField(i, i)
 			}
 		case json.ScanEnd:
-			if obj.start < 0 || obj.end < 0 {
+			if !isJSONSpace(c) {
 				return topObject{}, fmt.Errorf("invalid json")
 			}
-			return obj, nil
 		}
 	}
 
@@ -291,6 +293,130 @@ func DeleteTopLevelFieldsByPrefix(data []byte, prefix string, keep func(name str
 		}
 	}
 	return out, nil
+}
+
+// SkippedSessionRef records a string value skipped by Walker (under an
+// underscore-prefixed key) that holds a structurally valid v2 ciphertext.
+type SkippedSessionRef struct {
+	Path      string
+	SessionID string
+}
+
+// SkippedHybridSessionRefs returns every string value skipped by Walker that
+// holds a structurally valid v2 EJ[2:<sid>:<n>:<ct>] ciphertext, in document
+// order. It mirrors Walker's raw-underscore scoping rules so every v2 value in
+// a document is accounted for by either Walker or this scan.
+func SkippedHybridSessionRefs(data []byte) ([]SkippedSessionRef, error) {
+	type keySpan struct {
+		start int
+		end   int
+	}
+	type frame struct {
+		isComment bool
+		key       keySpan
+	}
+	var (
+		scanner      json.Scanner
+		inLiteral    bool
+		literalStart int
+		isComment    bool
+		curKey       keySpan
+		stack        []frame
+		refs         []SkippedSessionRef
+	)
+	scanner.Reset()
+
+	unquoteKey := func(span keySpan) (string, error) {
+		if span.end <= span.start {
+			return "", nil
+		}
+		unquoted, ok := json.UnquoteBytes(bytes.TrimSpace(data[span.start:span.end]))
+		if !ok {
+			return "", fmt.Errorf("invalid json")
+		}
+		return string(unquoted), nil
+	}
+
+	formatPath := func() (string, error) {
+		parts := make([]string, 0, len(stack)+1)
+		for _, f := range stack {
+			k, err := unquoteKey(f.key)
+			if err != nil {
+				return "", err
+			}
+			if k != "" {
+				parts = append(parts, k)
+			}
+		}
+		k, err := unquoteKey(curKey)
+		if err != nil {
+			return "", err
+		}
+		if k != "" {
+			parts = append(parts, k)
+		}
+		return strings.Join(parts, "."), nil
+	}
+
+	for i, c := range data {
+		v := scanner.Step(&scanner, int(c))
+		switch v {
+		case json.ScanContinue, json.ScanSkipSpace:
+			// Advance.
+		case json.ScanBeginLiteral:
+			inLiteral = true
+			literalStart = i
+		case json.ScanObjectKey:
+			inLiteral = false
+			isComment = data[literalStart+1] == '_'
+			curKey = keySpan{start: literalStart, end: i}
+		case json.ScanBeginObject:
+			// Underscore keys do not propagate into child objects, matching Walker.
+			stack = append(stack, frame{isComment: isComment, key: curKey})
+			isComment = false
+			curKey = keySpan{}
+		case json.ScanBeginArray:
+			// Arrays inherit their referencing key's comment state, matching Walker.
+			stack = append(stack, frame{isComment: isComment, key: curKey})
+			curKey = keySpan{}
+		case json.ScanError:
+			return nil, fmt.Errorf("invalid json")
+		case json.ScanEnd:
+			if !isJSONSpace(c) {
+				return nil, fmt.Errorf("invalid json")
+			}
+		default:
+			if inLiteral {
+				inLiteral = false
+				if isComment && data[literalStart] == '"' {
+					unquoted, ok := json.UnquoteBytes(bytes.TrimSpace(data[literalStart:i]))
+					if !ok {
+						return nil, fmt.Errorf("invalid json")
+					}
+					if sid, ok := ejsoncrypto.HybridBoxedSessionID(unquoted); ok {
+						path, err := formatPath()
+						if err != nil {
+							return nil, err
+						}
+						refs = append(refs, SkippedSessionRef{
+							Path:      path,
+							SessionID: sid,
+						})
+					}
+				}
+			}
+			if v == json.ScanEndObject || v == json.ScanEndArray {
+				top := stack[len(stack)-1]
+				stack = stack[:len(stack)-1]
+				isComment = top.isComment
+				curKey = top.key
+			}
+		}
+	}
+	if scanner.EOF() == json.ScanError {
+		return nil, fmt.Errorf("invalid json")
+	}
+	return refs, nil
 }
 
 func insertAfter(data []byte, anchor topField, quotedKey, rawVal []byte) []byte {

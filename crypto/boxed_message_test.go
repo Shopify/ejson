@@ -38,6 +38,23 @@ func TestBoxedMessageRoundtripping(t *testing.T) {
 			So(IsBoxedMessage([]byte("EJ[1:not-a-box]")), ShouldBeFalse)
 			So(IsBoxedMessage([]byte("EJ[2:0123456789abcdef0123456789abcdef:0:AAAA]")), ShouldBeTrue)
 			So(IsHybridBoxedMessage([]byte(wire)), ShouldBeFalse)
+			So(IsHybridBoxedMessage([]byte("EJ[02:0123456789abcdef0123456789abcdef:0:AAAA]")), ShouldBeFalse)
+			So(IsHybridBoxedMessage([]byte("EJ[+2:0123456789abcdef0123456789abcdef:0:AAAA]")), ShouldBeFalse)
+			So(IsHybridBoxedMessage([]byte("EJ[2:0123456789abcdef0123456789abcdef:0:not-b64!!]")), ShouldBeFalse)
+			So(IsHybridBoxedMessage([]byte("EJ[2:0123456789abcdef0123456789abcdef:0:AA\nAA]")), ShouldBeFalse)
+			for _, bad := range []string{
+				"EJ[01:AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=:AgICAgICAgICAgICAgICAgICAgICAgIC:AwMD]",
+				"EJ[+1:AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=:AgICAgICAgICAgICAgICAgICAgICAgIC:AwMD]",
+				"EJ[02:0123456789abcdef0123456789abcdef:0:AAAA]",
+				"EJ[+2:0123456789abcdef0123456789abcdef:0:AAAA]",
+				"EJ[-1:foo]",
+				"EJ[0:foo]",
+			} {
+				_, err := BoxedMessageVersion([]byte(bad))
+				So(err, ShouldNotBeNil)
+			}
+			var bm boxedMessage
+			So(bm.Load([]byte("EJ[01:AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=:AgICAgICAgICAgICAgICAgICAgICAgIC:AwMD]")), ShouldNotBeNil)
 		})
 	})
 }

@@ -14,10 +14,11 @@ const (
 )
 
 // legacyMessageParser is the already-boxed test that v1 encryption has always
-// used. Ordinary v1 encryption must keep skipping exactly the strings it
-// matches and sealing every other string, so it is intentionally no stricter
-// (it ignores the version digit and does not decode the fields) and no looser
-// than before v2 existed.
+// used. Except for structurally valid v2 values (which v1 encryption refuses
+// to enforce strict v1/v2 separation), ordinary v1 encryption must keep
+// skipping exactly the strings it matches and sealing every other string, so
+// it is intentionally no stricter (it ignores the version digit and does not
+// decode the fields) and no looser than before v2 existed.
 var legacyMessageParser = regexp.MustCompile("\\AEJ\\[(\\d):([A-Za-z0-9+=/]{44}):([A-Za-z0-9+=/]{32}):(.+)\\]\\z")
 
 // boxedMessage dumps and loads the v1 wire format for encrypted messages. The
@@ -54,15 +55,8 @@ func isLegacyBoxedMessage(data []byte) bool {
 // IsHybridBoxedMessage tests whether a value is a structurally valid v2
 // EJ[2:<sid>:<n>:<ct>] value. It never overlaps with the legacy v1 test.
 func IsHybridBoxedMessage(data []byte) bool {
-	version, fields, err := parseBoxedEnvelope(data)
-	if err != nil || version != SchemaVersionHybrid {
-		return false
-	}
-	if len(fields) != 3 || !isValidSessionID(fields[0]) || fields[2] == "" {
-		return false
-	}
-	_, err = parseCounter(fields[1])
-	return err == nil
+	_, ok := HybridBoxedSessionID(data)
+	return ok
 }
 
 // BoxedMessageVersion returns the schema version of an EJ[...] value, or an
@@ -136,10 +130,24 @@ func parseBoxedEnvelope(data []byte) (version int, fields []string, err error) {
 		return 0, nil, fmt.Errorf("invalid message format")
 	}
 
-	version, err = strconv.Atoi(versionString)
+	version, err = parseSchemaVersion(versionString)
 	if err != nil {
 		return 0, nil, err
 	}
 
 	return version, strings.Split(rest, ":"), nil
+}
+
+// parseSchemaVersion parses a canonical positive base-10 schema version,
+// rejecting leading zeros ("02"), signs ("+2", "-1"), and zero ("0").
+func parseSchemaVersion(s string) (int, error) {
+	if s == "" || s[0] < '1' || s[0] > '9' {
+		return 0, fmt.Errorf("invalid message format")
+	}
+	for i := 1; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return 0, fmt.Errorf("invalid message format")
+		}
+	}
+	return strconv.Atoi(s)
 }

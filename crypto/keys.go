@@ -28,7 +28,8 @@ const (
 	// from v1 64-hex public keys in keydirs, Secret Manager, and Kubernetes Secrets.
 	HybridKeyIDPrefix = "ejv2-"
 
-	hybridPublicKeyPrefix = "v2:"
+	// HybridPublicKeyPrefix marks v2 hybrid public keys in _public_key.
+	HybridPublicKeyPrefix = "v2:"
 )
 
 // PublicKey is a schema-aware ejson public key.
@@ -81,7 +82,7 @@ type HybridPublicKey struct {
 func (k HybridPublicKey) Version() int { return SchemaVersionHybrid }
 
 func (k HybridPublicKey) String() string {
-	return hybridPublicKeyPrefix + base64.StdEncoding.EncodeToString(k.raw)
+	return HybridPublicKeyPrefix + base64.StdEncoding.EncodeToString(k.raw)
 }
 
 // KeyID returns "ejv2-" + lowercase hex SHA-384 of the 1,665 public-key bytes
@@ -143,8 +144,7 @@ func NewHybridPublicKey(payload []byte) (HybridPublicKey, error) {
 // ParsePublicKeyString parses a public key in ejson document form. Legacy v1
 // keys are bare 64-character hex strings. Hybrid v2 keys are v2:<base64>.
 func ParsePublicKeyString(s string) (PublicKey, error) {
-	s = strings.TrimSpace(s)
-	if strings.HasPrefix(s, hybridPublicKeyPrefix) {
+	if strings.HasPrefix(s, HybridPublicKeyPrefix) {
 		return ParseHybridPublicKeyString(s)
 	}
 	return ParseLegacyPublicKeyString(s)
@@ -166,10 +166,14 @@ func ParseLegacyPublicKeyString(s string) (LegacyPublicKey, error) {
 
 // ParseHybridPublicKeyString parses a v2 hybrid public key ("v2:<base64>").
 func ParseHybridPublicKeyString(s string) (HybridPublicKey, error) {
-	if !strings.HasPrefix(s, hybridPublicKeyPrefix) {
+	if !strings.HasPrefix(s, HybridPublicKeyPrefix) {
 		return HybridPublicKey{}, fmt.Errorf("public key invalid")
 	}
-	payload, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(s, hybridPublicKeyPrefix))
+	b64 := strings.TrimPrefix(s, HybridPublicKeyPrefix)
+	if strings.ContainsAny(b64, "\r\n") {
+		return HybridPublicKey{}, fmt.Errorf("public key invalid")
+	}
+	payload, err := base64.StdEncoding.DecodeString(b64)
 	if err != nil {
 		return HybridPublicKey{}, fmt.Errorf("public key invalid")
 	}

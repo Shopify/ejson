@@ -10,6 +10,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 )
@@ -56,7 +57,7 @@ func SessionIDFromEnc(enc []byte) string {
 // ParseSession parses a session ID and its base64-encoded encapsulation and
 // verifies that the ID matches SHA-384(enc)[:16].
 func ParseSession(id, encB64 string) (Session, error) {
-	if !isValidSessionID(id) || encB64 == "" {
+	if !isValidSessionID(id) || encB64 == "" || strings.ContainsAny(encB64, "\r\n") {
 		return Session{}, fmt.Errorf("invalid v2 session")
 	}
 	enc, err := base64.StdEncoding.DecodeString(encB64)
@@ -384,6 +385,16 @@ func dumpHybridBoxedMessage(sid string, n uint64, ct []byte) []byte {
 	return []byte(fmt.Sprintf("EJ[%d:%s:%d:%s]", SchemaVersionHybrid, sid, n, base64.StdEncoding.EncodeToString(ct)))
 }
 
+// HybridBoxedSessionID returns the session ID of a structurally valid v2
+// EJ[2:<sid>:<n>:<ct>] value, or ("", false) if data is not one.
+func HybridBoxedSessionID(data []byte) (string, bool) {
+	sid, _, _, err := loadHybridBoxedMessage(data)
+	if err != nil {
+		return "", false
+	}
+	return sid, true
+}
+
 func loadHybridBoxedMessage(from []byte) (sid string, n uint64, ct []byte, err error) {
 	version, fields, err := parseBoxedEnvelope(from)
 	if err != nil {
@@ -398,6 +409,9 @@ func loadHybridBoxedMessage(from []byte) (sid string, n uint64, ct []byte, err e
 	n, err = parseCounter(fields[1])
 	if err != nil {
 		return "", 0, nil, fmt.Errorf("nonce invalid")
+	}
+	if strings.ContainsAny(fields[2], "\r\n") {
+		return "", 0, nil, fmt.Errorf("invalid message format")
 	}
 	ct, err = base64.StdEncoding.DecodeString(fields[2])
 	if err != nil || len(ct) == 0 {

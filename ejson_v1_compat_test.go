@@ -10,9 +10,12 @@ import (
 	"testing"
 )
 
-// Ordinary v1 encryption must treat exactly the same strings as already boxed
-// as it did before v2 existed. This test only uses the v1 API so that it can
-// be run unchanged against older releases.
+// Ordinary v1 encryption must treat the same strings as already boxed as it
+// did before v2 existed, with the single intentional exception that
+// structurally valid v2 values (EJ[2:<32-hex>:<n>:<valid-b64>]) are refused to
+// enforce strict v1/v2 separation (see TestV1EncryptRefusesValidHybridValues).
+// This test only uses the v1 API so that it can be run unchanged against older
+// releases.
 func TestV1EncryptKeepsLegacyBoxedBoundary(t *testing.T) {
 	const (
 		field1 = "12345678901234567890123456789012345678901234" // 44 base64 characters
@@ -33,6 +36,9 @@ func TestV1EncryptKeepsLegacyBoxedBoundary(t *testing.T) {
 		"EJ[01:" + field1 + ":" + field2 + ":a]",
 		"EJ[7:x]",
 		"EJ[2:not-a-session:0:x]",
+		"EJ[02:0123456789abcdef0123456789abcdef:0:AAAA]",
+		"EJ[+2:0123456789abcdef0123456789abcdef:0:AAAA]",
+		"EJ[2:0123456789abcdef0123456789abcdef:0:not-b64!!]",
 	}
 
 	pub, priv, err := GenerateKeypair()
@@ -109,4 +115,31 @@ func TestV1EncryptKeepsLegacyBoxedBoundary(t *testing.T) {
 			}
 		}
 	})
+}
+
+// TestV1EncryptRefusesValidHybridValues documents the intentional exception to
+// legacy v1 sealing: a structurally valid EJ[2:<sid>:<n>:<ct>] value is refused
+// rather than double-encrypted, while non-canonical variants like EJ[02:...]
+// are sealed as plaintext.
+func TestV1EncryptRefusesValidHybridValues(t *testing.T) {
+	pub, _, err := GenerateKeypair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	doc := fmt.Sprintf("{\n  \"_public_key\": %q,\n  \"value\": \"EJ[2:0123456789abcdef0123456789abcdef:0:c3ludGhldGlj]\"\n}\n", pub)
+	path := filepath.Join(t.TempDir(), "secrets.ejson")
+	if err := os.WriteFile(path, []byte(doc), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, err = EncryptFileInPlace(path)
+	if err == nil || !strings.Contains(err.Error(), "v1 document cannot contain EJ[2:...] values") {
+		t.Fatalf("got error %v, want v1/v2 separation refusal", err)
+	}
+	after, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(after) != doc {
+		t.Fatalf("refused file changed:\n%s", after)
+	}
 }

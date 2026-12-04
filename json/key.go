@@ -30,6 +30,10 @@ var ErrPublicKeyDuplicate = errors.New("public key appears more than once in EJS
 // ErrSessionInvalid means a top-level _ejson_v2_session_<sid> field was malformed.
 var ErrSessionInvalid = errors.New("v2 session field has invalid format")
 
+// ErrSessionDuplicate means a top-level _ejson_v2_session_<sid> field appears
+// more than once at the top level.
+var ErrSessionDuplicate = errors.New("v2 session field appears more than once in EJSON file")
+
 // ErrSessionFieldCollision means a v1 document uses the top-level
 // _ejson_v2_session_ prefix, which v1 never reserved, for its own data.
 var ErrSessionFieldCollision = errors.New("field name is reserved for v2 session metadata")
@@ -54,10 +58,46 @@ func ExtractPublicKey(data []byte) (key [32]byte, err error) {
 
 // ExtractCryptoPublicKey finds the _public_key value in an EJSON document and
 // parses it into a schema-aware public key (v1 legacy or v2 hybrid).
+//
+// Pure v1 documents retain legacy last-wins behavior for duplicate _public_key
+// fields; documents involving a v2 public key fail closed with
+// ErrPublicKeyDuplicate when _public_key appears more than once (comparing
+// decoded JSON key names).
 func ExtractCryptoPublicKey(data []byte) (ejsoncrypto.PublicKey, error) {
-	ks, err := extractTopLevelString(data, PublicKeyField, ErrPublicKeyMissing, ErrPublicKeyInvalid)
+	parsed, err := parseTopObject(data)
 	if err != nil {
-		return nil, err
+		var obj map[string]stdjson.RawMessage
+		if uerr := stdjson.Unmarshal(data, &obj); uerr != nil {
+			return nil, uerr
+		}
+		return nil, ErrPublicKeyMissing
+	}
+	var (
+		pubCount  int
+		lastField topField
+		hasHybrid bool
+	)
+	for _, f := range parsed.fields {
+		if f.name != PublicKeyField {
+			continue
+		}
+		pubCount++
+		lastField = f
+		var s string
+		if stdjson.Unmarshal(data[f.valStart:f.valEnd], &s) == nil &&
+			strings.HasPrefix(s, ejsoncrypto.HybridPublicKeyPrefix) {
+			hasHybrid = true
+		}
+	}
+	if pubCount == 0 {
+		return nil, ErrPublicKeyMissing
+	}
+	if pubCount > 1 && hasHybrid {
+		return nil, ErrPublicKeyDuplicate
+	}
+	var ks string
+	if err := stdjson.Unmarshal(data[lastField.valStart:lastField.valEnd], &ks); err != nil {
+		return nil, ErrPublicKeyInvalid
 	}
 	key, err := ejsoncrypto.ParsePublicKeyString(ks)
 	if err != nil {
@@ -66,40 +106,20 @@ func ExtractCryptoPublicKey(data []byte) (ejsoncrypto.PublicKey, error) {
 	return key, nil
 }
 
-// ExtractSessions reads the effective top-level v2 session records for decryption.
-// As with other decoded object fields, the last occurrence of each name wins.
+// ExtractSessions parses every top-level v2 session field in document order.
+// Both readers and writers require every _ejson_v2_session_<sid> field to be
+// valid and unique (comparing decoded JSON key names), so a later valid record
+// cannot mask an earlier malformed or duplicate one.
 func ExtractSessions(data []byte) ([]ejsoncrypto.Session, error) {
-	var obj map[string]any
-	if err := stdjson.Unmarshal(data, &obj); err != nil {
-		return nil, err
-	}
-	var sessions []ejsoncrypto.Session
-	for k, v := range obj {
-		if !strings.HasPrefix(k, ejsoncrypto.SessionFieldPrefix) {
-			continue
-		}
-		sid := strings.TrimPrefix(k, ejsoncrypto.SessionFieldPrefix)
-		s, ok := v.(string)
-		if !ok {
-			return nil, ErrSessionInvalid
-		}
-		sess, err := ejsoncrypto.ParseSession(sid, s)
-		if err != nil {
-			return nil, ErrSessionInvalid
-		}
-		sessions = append(sessions, sess)
-	}
-	return sessions, nil
-}
-
-// SessionsForWrite parses every top-level v2 session field in document order.
-// Unlike a reader, a writer may preserve or delete all occurrences of a name,
-// so a later valid record must not hide an earlier malformed one.
-func SessionsForWrite(data []byte) ([]ejsoncrypto.Session, error) {
 	obj, err := parseTopObject(data)
 	if err != nil {
+		var m map[string]any
+		if uerr := stdjson.Unmarshal(data, &m); uerr != nil {
+			return nil, uerr
+		}
 		return nil, err
 	}
+	seen := make(map[string]struct{})
 	var sessions []ejsoncrypto.Session
 	for _, f := range obj.fields {
 		if !strings.HasPrefix(f.name, ejsoncrypto.SessionFieldPrefix) {
@@ -114,6 +134,10 @@ func SessionsForWrite(data []byte) ([]ejsoncrypto.Session, error) {
 		if err != nil {
 			return nil, ErrSessionInvalid
 		}
+		if _, dup := seen[sid]; dup {
+			return nil, ErrSessionDuplicate
+		}
+		seen[sid] = struct{}{}
 		sessions = append(sessions, session)
 	}
 	return sessions, nil
@@ -121,7 +145,7 @@ func SessionsForWrite(data []byte) ([]ejsoncrypto.Session, error) {
 
 // DeleteSessions removes only verified v2 session records.
 func DeleteSessions(data []byte) ([]byte, error) {
-	if _, err := SessionsForWrite(data); err != nil {
+	if _, err := ExtractSessions(data); err != nil {
 		return nil, err
 	}
 	return DeleteTopLevelFieldsByPrefix(data, ejsoncrypto.SessionFieldPrefix, nil)

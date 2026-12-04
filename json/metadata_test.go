@@ -2,6 +2,7 @@ package json
 
 import (
 	stdjson "encoding/json"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -142,6 +143,43 @@ func TestMetadataEditPreconditions(t *testing.T) {
 		if _, err := InsertSession([]byte(doc), session); err == nil {
 			t.Fatalf("InsertSession(%s) unexpectedly succeeded", doc)
 		}
+	}
+}
+
+func TestSkippedHybridSessionRefs(t *testing.T) {
+	const (
+		sid1 = "0123456789abcdef0123456789abcdef"
+		sid2 = "fedcba9876543210fedcba9876543210"
+		sid3 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+		sid4 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+		sid5 = "cccccccccccccccccccccccccccccccc"
+	)
+	val := func(sid string) string {
+		return "EJ[2:" + sid + ":0:AAAA]"
+	}
+	doc := `{
+  "_public_key": "v2:abc",
+  "_backup": "` + val(sid1) + `",
+  "nested": {"_inner": "` + val(sid2) + `", "active": "` + val(sid5) + `"},
+  "_backups": ["plain", "` + val(sid3) + `"],
+  "_wrapper": {"active": "` + val(sid5) + `", "_deep": "` + val(sid4) + `"},
+  "_escaped_val": "\u0045J[2:` + sid1 + `:1:AAAA]",
+  "_non_canonical": "EJ[02:` + sid5 + `:0:AAAA]",
+  "\u005fnot_skipped": "` + val(sid5) + `"
+}`
+	got, err := SkippedHybridSessionRefs([]byte(doc))
+	if err != nil {
+		t.Fatalf("SkippedHybridSessionRefs: %v", err)
+	}
+	want := []SkippedSessionRef{
+		{Path: "_backup", SessionID: sid1},
+		{Path: "nested._inner", SessionID: sid2},
+		{Path: "_backups", SessionID: sid3},
+		{Path: "_wrapper._deep", SessionID: sid4},
+		{Path: "_escaped_val", SessionID: sid1},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("SkippedHybridSessionRefs:\ngot:  %#v\nwant: %#v", got, want)
 	}
 }
 
