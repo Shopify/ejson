@@ -263,7 +263,7 @@ func TestKeygenWritesPrivateKeyOwnerReadOnly(t *testing.T) {
 		t.Skip("requires POSIX file permissions")
 	}
 	keydir := t.TempDir()
-	if err := keygenAction(nil, keydir, true); err != nil {
+	if err := keygenAction(nil, keydir, true, "v1"); err != nil {
 		t.Fatal(err)
 	}
 	entries, err := os.ReadDir(keydir)

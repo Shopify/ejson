@@ -40,6 +40,32 @@ func main() {
 			},
 		},
 		{
+			Name:      "reencrypt",
+			ShortName: "r",
+			Usage:     "decrypt and re-encrypt one or more EJSON files, compacting v2 sessions or migrating to a new public key",
+			Flags: []cli.Flag{
+				cli.BoolFlag{
+					Name:  "key-from-stdin",
+					Usage: "Read the private key from STDIN",
+				},
+				cli.StringFlag{
+					Name:  "to-public-key",
+					Usage: "Replace _public_key with this v1 or v2 public key while re-encrypting",
+				},
+			},
+			Action: func(c *cli.Context) {
+				userSuppliedPrivateKey, err := readStdinKey(c.Bool("key-from-stdin"))
+				if err != nil {
+					fmt.Fprintln(os.Stderr, "Failed to read from stdin:", err)
+					os.Exit(1)
+				}
+				if err := reencryptAction(c.Args(), c.GlobalString("keydir"), userSuppliedPrivateKey, c.String("to-public-key")); err != nil {
+					fmt.Fprintln(os.Stderr, "Re-encryption failed:", err)
+					os.Exit(1)
+				}
+			},
+		},
+		{
 			Name:      "decrypt",
 			ShortName: "d",
 			Usage:     "decrypt an EJSON file",
@@ -54,14 +80,10 @@ func main() {
 				},
 			},
 			Action: func(c *cli.Context) {
-				var userSuppliedPrivateKey string
-				if c.Bool("key-from-stdin") {
-					stdinContent, err := io.ReadAll(os.Stdin)
-					if err != nil {
-						fmt.Fprintln(os.Stderr, "Failed to read from stdin:", err)
-						os.Exit(1)
-					}
-					userSuppliedPrivateKey = strings.TrimSpace(string(stdinContent))
+				userSuppliedPrivateKey, err := readStdinKey(c.Bool("key-from-stdin"))
+				if err != nil {
+					fmt.Fprintln(os.Stderr, "Failed to read from stdin:", err)
+					os.Exit(1)
 				}
 				if err := decryptAction(c.Args(), c.GlobalString("keydir"), userSuppliedPrivateKey, c.String("o")); err != nil {
 					fmt.Fprintln(os.Stderr, "Decryption failed:", err)
@@ -78,9 +100,22 @@ func main() {
 					Name:  "write, w",
 					Usage: "rather than printing both keys, print the public and write the private into the keydir",
 				},
+				cli.StringFlag{
+					Name:  "scheme",
+					Value: "v1",
+					Usage: "key scheme to generate: v1 or v2",
+				},
+				cli.BoolFlag{
+					Name:  "pqc",
+					Usage: "generate a v2 post-quantum hybrid HPKE (MLKEM1024-P384) keypair",
+				},
 			},
 			Action: func(c *cli.Context) {
-				if err := keygenAction(c.Args(), c.GlobalString("keydir"), c.Bool("write")); err != nil {
+				scheme := c.String("scheme")
+				if c.Bool("pqc") {
+					scheme = "v2"
+				}
+				if err := keygenAction(c.Args(), c.GlobalString("keydir"), c.Bool("write"), scheme); err != nil {
 					fmt.Fprintln(os.Stderr, "Key generation failed:", err)
 					os.Exit(1)
 				}
@@ -91,4 +126,15 @@ func main() {
 		fmt.Fprintln(os.Stderr, "Unexpected failure:", err)
 		os.Exit(1)
 	}
+}
+
+func readStdinKey(fromStdin bool) (string, error) {
+	if !fromStdin {
+		return "", nil
+	}
+	stdinContent, err := io.ReadAll(os.Stdin)
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(string(stdinContent)), nil
 }
