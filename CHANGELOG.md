@@ -1,3 +1,8 @@
+# 1.7.0
+
+* Add an opt-in v2 schema with hybrid post-quantum encryption. Generate a v2 keypair with `ejson keygen --pqc`; v1 remains the default.
+* Add `ejson reencrypt` to rotate keys, migrate a file to v2, or compact v2 sessions.
+
 # 1.6.2
 
 * Publish the Ruby gem alongside the Go 1.27.4 and `golang.org/x/crypto` v0.59.0 binaries after bumping the release workflow's `.ruby-version` to 3.3.12 (#268).
