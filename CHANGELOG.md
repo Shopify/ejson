@@ -1,3 +1,7 @@
+# 1.7.1
+
+* Security: release binaries are built with Go 1.27.5. This fixes the Go standard library advisories that `govulncheck -mode=binary` reports for 1.7.0, including GO-2026-7038 (CVE-2026-97050) in `encoding/json`.
+
 # 1.7.0
 
 * Add an opt-in v2 schema with hybrid post-quantum encryption. Generate a v2 keypair with `ejson keygen --pqc`; v1 remains the default.
