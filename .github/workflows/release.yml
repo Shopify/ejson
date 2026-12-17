@@ -50,7 +50,7 @@ jobs:
         with:
           subject-path: "dist/*.deb"
       - name: Set up Ruby
-        uses: ruby/setup-ruby@14594264cd68ce8a2345dd349bc3d138a4ef85c8 # v1.327.0
+        uses: ruby/setup-ruby@d04e0ade5751d863a3a446549819cebffb0a6973 # v1.349.0
       - name: Build gem
         run: make gem
       - name: Upload gem
@@ -73,7 +73,7 @@ jobs:
         with:
           name: gem
       - name: Set up Ruby
-        uses: ruby/setup-ruby@14594264cd68ce8a2345dd349bc3d138a4ef85c8 # v1.327.0
+        uses: ruby/setup-ruby@d04e0ade5751d863a3a446549819cebffb0a6973 # v1.349.0
         with:
           ruby-version: ruby
       - name: Configure RubyGems credentials
