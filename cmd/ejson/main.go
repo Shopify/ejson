@@ -24,7 +24,7 @@ func main() {
 		},
 	}
 	app.Usage = "manage encrypted secrets using public key encryption"
-	app.Version = VERSION
+	app.Version = version()
 	app.Author = "Burke Libbey"
 	app.Email = "burke.libbey@shopify.com"
 	app.Commands = []cli.Command{
