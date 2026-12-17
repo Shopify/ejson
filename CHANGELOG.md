@@ -1,3 +1,7 @@
+# 1.7.2
+
+* `ejson --version` now reports the installed version when ejson is built with `go install github.com/Shopify/ejson/cmd/ejson@<version>`. Previously those builds always printed `1.5.0`. Release binaries and the gem already reported the correct version.
+
 # 1.7.1
 
 * Security: release binaries are built with Go 1.27.5. This fixes the Go standard library advisories that `govulncheck -mode=binary` reports for 1.7.0, including GO-2026-7038 (CVE-2026-97050) in `encoding/json`.
