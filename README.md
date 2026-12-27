@@ -31,11 +31,10 @@ a portion of secrets as environment variables for environments/tools that requir
 
 You can download the `.deb` package from [Github Releases](https://github.com/Shopify/ejson/releases).
 
-On development machines (64-bit linux or OS X), the recommended installation
+On development machines (64-bit Linux or macOS, the recommended installation
 method is via Homebrew:
 
 ```
-brew tap shopify/shopify
 brew install ejson
 ```
 
